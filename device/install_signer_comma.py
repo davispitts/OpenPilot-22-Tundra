@@ -179,9 +179,10 @@ if not os.path.exists(PAYLOAD):
 
 time.sleep(0.3)
 log("-- DID writes + upload --")
-uds(p, [0x2E, 0x02, 0x03, 0x01, 0, 0, 0, 0], "DID 203", retries=4)
-uds(p, [0x2E, 0x02, 0x01] + list(K201), "DID 201", retries=4)
-uds(p, [0x2E, 0x02, 0x02] + list(IV202), "DID 202", retries=4)
+# dependency order: key (201) + IV (202) first, then enable (203)
+uds(p, [0x2E, 0x02, 0x01] + list(K201), "DID 201 key", retries=4)
+uds(p, [0x2E, 0x02, 0x02] + list(IV202), "DID 202 iv", retries=4)
+uds(p, [0x2E, 0x02, 0x03, 0x01, 0, 0, 0, 0], "DID 203 enable", retries=4, raise_on_nrc=False)
 uds(p, [0x34] + list(b"\x01\x46\x01\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "RequestDownload", retries=4)
 pl = open(PAYLOAD, "rb").read(); assert len(pl) == 0x1000, f"payload len {len(pl)}"
 for i in range(4):
