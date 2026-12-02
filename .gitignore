@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+*.bak*
+*.orig*
+*.bin
+resident/build/
