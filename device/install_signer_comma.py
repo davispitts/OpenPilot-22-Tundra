@@ -34,17 +34,23 @@ def log(*a): print(*a, flush=True)
 def _rx(p):
     return [bytes(m[-2]) for m in p.can_recv() if m[-1] == BUS and m[0] == RX]
 
-def isotp_send(p, data, timeout=1.0):
+FC_DEBUG = os.environ.get("FC_DEBUG")
+def isotp_send(p, data, timeout=0.6):
     if len(data) <= 7:
         p.can_send(TX, bytes([len(data)]) + data + b'\x00' * (7 - len(data)), BUS); return
     p.can_send(TX, bytes([0x10 | ((len(data) >> 8) & 0x0F), len(data) & 0xFF]) + data[:6], BUS)
-    bs = stmin = 0; t = time.time()
+    bs = stmin = 0; t = time.time(); got_fc = False
     while time.time() - t < timeout:
         fc = [b for b in _rx(p) if b and (b[0] >> 4) == 3]
-        if fc: bs, stmin = fc[0][1], fc[0][2]; break
+        if fc:
+            bs, stmin = fc[0][1], fc[0][2]; got_fc = True
+            if FC_DEBUG: log(f"    [FC {fc[0][:3].hex()}]")
+            break
         time.sleep(0.001)
+    if not got_fc and FC_DEBUG:
+        log("    [no FC received; sending CFs anyway]")
     idx, sn, cnt = 6, 1, 0
-    delay = (stmin / 1000.0) if 0 < stmin <= 0x7F else 0.0003
+    delay = max((stmin / 1000.0) if 0 < stmin <= 0x7F else 0.0, 0.002)  # >=2ms floor
     while idx < len(data):
         cf = bytes([0x20 | (sn & 0x0F)]) + data[idx:idx + 7]
         p.can_send(TX, cf + b'\x00' * (8 - len(cf)), BUS)
@@ -73,13 +79,19 @@ def isotp_recv(p, timeout=2.0):
         time.sleep(0.002)
     return data or None
 
-def uds(p, req, label, to=2.0, raise_on_nrc=True, quiet=False):
-    p.can_clear(0xFFFF); isotp_send(p, bytes(req))
-    t = time.time(); r = None
-    while time.time() - t < to + 1.0:
-        r = isotp_recv(p, to)
-        if r and len(r) >= 3 and r[0] == 0x7F and r[2] == 0x78: continue
-        break
+def uds(p, req, label, to=2.0, raise_on_nrc=True, quiet=False, retries=1):
+    for attempt in range(retries):
+        p.can_clear(0xFFFF); isotp_send(p, bytes(req))
+        t = time.time(); r = None
+        while time.time() - t < to + 1.0:
+            r = isotp_recv(p, to)
+            if r and len(r) >= 3 and r[0] == 0x7F and r[2] == 0x78: continue
+            break
+        if r is not None:
+            break
+        if attempt + 1 < retries:
+            if not quiet: log(f"  {label}: timeout, retry {attempt+1}")
+            time.sleep(0.1)
     if r is None:
         if not quiet: log(f"  {label}: TIMEOUT")
         if raise_on_nrc: raise RuntimeError(f"{label} timeout")
@@ -161,11 +173,12 @@ if not sa_ok:
 if not os.path.exists(PAYLOAD):
     log(f"!! payload missing: {PAYLOAD}"); raise SystemExit(1)
 
+time.sleep(0.3)
 log("-- DID writes + upload --")
-uds(p, [0x2E, 0x02, 0x03, 0x01, 0, 0, 0, 0], "DID 203")
-uds(p, [0x2E, 0x02, 0x01] + list(K201), "DID 201")
-uds(p, [0x2E, 0x02, 0x02] + list(IV202), "DID 202")
-uds(p, [0x34] + list(b"\x01\x46\x01\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "RequestDownload")
+uds(p, [0x2E, 0x02, 0x03, 0x01, 0, 0, 0, 0], "DID 203", retries=4)
+uds(p, [0x2E, 0x02, 0x01] + list(K201), "DID 201", retries=4)
+uds(p, [0x2E, 0x02, 0x02] + list(IV202), "DID 202", retries=4)
+uds(p, [0x34] + list(b"\x01\x46\x01\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "RequestDownload", retries=4)
 pl = open(PAYLOAD, "rb").read(); assert len(pl) == 0x1000, f"payload len {len(pl)}"
 for i in range(4):
     uds(p, [0x36, i + 1] + list(pl[i*0x400:(i+1)*0x400]), f"TransferData {i}", to=3.0)
