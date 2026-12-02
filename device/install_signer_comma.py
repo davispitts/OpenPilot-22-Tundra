@@ -128,24 +128,28 @@ def boot_race(p, window=150):
         time.sleep(0.001)
     log("boot race: no fresh boot (saw %d)" % n); return False
 
-def security_access(p, tries=30):
-    """Retry 27 01 until the bootloader answers with a seed, then send the key."""
-    seed = None
-    for i in range(tries):
-        r = uds(p, [0x27, 0x01] + [0] * 16, f"27 01 seed[{i}]", to=0.4, raise_on_nrc=False, quiet=True)
+def security_access(p, attempts=8):
+    """Full seed+key exchange, retried (busy bus drops frames). Fresh seed each attempt."""
+    for a in range(attempts):
+        seed = None
+        for i in range(12):
+            r = uds(p, [0x27, 0x01] + [0] * 16, "27 01 seed", to=0.5, raise_on_nrc=False, quiet=True)
+            if r is not None and r[0] == 0x67:
+                seed = bytes(r[2:]); break
+            if r is not None and r[0] == 0x7F and r[2] == 0x7E:
+                log("  27 01: notSupportedInSession (not in programming session)"); return False
+            time.sleep(0.2)
+        if seed is None:
+            continue
+        key = AES.new(SECRET, AES.MODE_ECB).decrypt(b'\x00' * 16)
+        key = AES.new(key, AES.MODE_ECB).encrypt(seed)
+        r = uds(p, [0x27, 0x02] + list(key), "27 02 send key", to=1.5, raise_on_nrc=False, quiet=True)
         if r is not None and r[0] == 0x67:
-            seed = bytes(r[2:]); log(f"  27 01 seed ok: {seed.hex()}"); break
-        if r is not None and r[0] == 0x7F and r[2] == 0x7E:
-            log("  27 01: notSupportedInSession (not in programming session)"); return False
-        time.sleep(0.3)
-    if seed is None:
-        log("  27 01: no seed after retries"); return False
-    key = AES.new(SECRET, AES.MODE_ECB).decrypt(b'\x00' * 16)
-    key = AES.new(key, AES.MODE_ECB).encrypt(seed)
-    r = uds(p, [0x27, 0x02] + list(key), "27 02 send key", to=1.0, raise_on_nrc=False)
-    ok = r is not None and r[0] == 0x67
-    log("  *** SECURITY ACCESS UNLOCKED ***" if ok else "  SA key rejected")
-    return ok
+            log(f"  SA ok (attempt {a+1}, seed {seed.hex()})"); log("  *** SECURITY ACCESS UNLOCKED ***")
+            return True
+        log(f"  SA attempt {a+1}: key {'rejected '+bytes(r).hex() if r is not None else 'timeout'}, retrying")
+        time.sleep(0.2)
+    return False
 
 p = Panda(); p.set_safety_mode(3); time.sleep(0.3)
 log(f"== install_signer_comma  mode={MODE}  bus={BUS}  (ELM327) ==")
@@ -181,9 +185,9 @@ uds(p, [0x2E, 0x02, 0x02] + list(IV202), "DID 202", retries=4)
 uds(p, [0x34] + list(b"\x01\x46\x01\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "RequestDownload", retries=4)
 pl = open(PAYLOAD, "rb").read(); assert len(pl) == 0x1000, f"payload len {len(pl)}"
 for i in range(4):
-    uds(p, [0x36, i + 1] + list(pl[i*0x400:(i+1)*0x400]), f"TransferData {i}", to=3.0)
-uds(p, [0x37], "TransferExit")
-uds(p, [0x31, 0x01, 0x10, 0xF0] + list(b"\x45\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "verify 45 01")
+    uds(p, [0x36, i + 1] + list(pl[i*0x400:(i+1)*0x400]), f"TransferData {i}", to=3.0, retries=4)
+uds(p, [0x37], "TransferExit", retries=4)
+uds(p, [0x31, 0x01, 0x10, 0xF0] + list(b"\x45\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "verify 45 01", retries=4)
 log("  *** signer uploaded + verified ***")
 p.can_clear(0xFFFF)
 isotp_send(p, bytes([0x31, 0x01, 0xFF, 0x00]) + b"\x45\x01" + struct.pack('!I', 0xE0000) + struct.pack('!I', 0x8000))
