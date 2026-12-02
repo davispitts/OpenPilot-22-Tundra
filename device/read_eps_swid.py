@@ -1,22 +1,36 @@
 #!/usr/bin/env python3
-"""Phase 0 — map the EPS bus and read the Tundra EPS software/cal IDs via the comma panda.
+"""Phase 0 — map the EPS bus + read Tundra EPS software/cal IDs via the comma panda.
 
-Passive sniff (SAFETY_SILENT, no TX) of each bus first: shows which bus carries the car
-traffic and whether SECOC_SYNCHRONIZATION(0x00F)/STEERING_LKA(0x2E4)/STEERING_LTA_2(0x131)
-are live. Then a UDS read (SAFETY_ELM327) of the EPS (tx 0x7A1 / rx 0x7A9) for SW + cal IDs
-to compare to 8965F3401200/8965F3402200 and 8A3113405000. Read-only. Run parked, engine on.
+This build's panda exposes no SAFETY_* class attributes, so we use the stable integer
+safety-mode numbers directly: 0=SILENT, 3=ELM327, 17=ALLOUTPUT. The passive sniff needs
+no mode (RX always works); the UDS read needs a TX-permissive mode (try ALLOUTPUT, else
+ELM327). Read-only (service 0x22). Run parked, engine on.
 """
 import sys, time, collections
 from panda import Panda
 
 TX, RX = 0x7A1, 0x7A9
-DIDS = {0xF187: "mfr spare part #", 0xF188: "ECU software #", 0xF189: "ECU sw version",
-        0xF18C: "serial/cal", 0xF191: "hardware #", 0xF194: "supplier sw ver",
-        0xF195: "supplier sw ver2", 0xF190: "VIN/serial"}
+SILENT, ELM327, ALLOUTPUT = 0, 3, 17
+DIDS = {0xF187: "mfr spare part#", 0xF188: "ECU software#", 0xF189: "ECU sw version",
+        0xF18C: "serial/cal", 0xF191: "hardware#", 0xF194: "supplier sw ver",
+        0xF195: "supplier sw ver2", 0xF190: "VIN"}
 WATCH = {0x00F: "SECOC_SYNC", 0x2E4: "STEERING_LKA", 0x131: "STEERING_LTA_2", 0x7A9: "EPS_UDS_resp"}
 
+def try_mode(p, mode, name):
+    try:
+        p.set_safety_mode(mode); time.sleep(0.25)
+        sm = None
+        try: sm = p.health().get("safety_mode")
+        except Exception: pass
+        ok = (sm is None or sm == mode)
+        print(f"  safety_mode -> {name}({mode})  health={sm}  {'ok' if ok else 'DID NOT TAKE'}")
+        return ok
+    except Exception as e:
+        print(f"  safety_mode {name}({mode}) failed: {e}")
+        return False
+
 def sniff(p, bus, dur=2.0):
-    p.set_safety_mode(Panda.SAFETY_SILENT); p.can_clear(0xFFFF)
+    p.can_clear(0xFFFF)
     seen = collections.Counter(); t = time.time()
     while time.time() - t < dur:
         for m in p.can_recv():
@@ -49,33 +63,39 @@ def isotp_read(p, bus, did, timeout=0.6):
     return data or None
 
 p = Panda()
-modes = [a for a in dir(Panda) if a.startswith("SAFETY_")]
-print("panda", p.get_serial()[0], "| available safety modes:", ",".join(modes))
-has_elm = hasattr(Panda, "SAFETY_ELM327")
+try: print("panda", p.get_serial()[0], "| health:", {k: p.health().get(k) for k in ("safety_mode","car_harness_status") if isinstance(p.health(), dict)})
+except Exception: print("panda", p.get_serial()[0])
+
+# ---- 1) passive sniff (no TX) ----
+try_mode(p, SILENT, "SILENT")
 buses = [int(sys.argv[1])] if len(sys.argv) > 1 else [0, 1, 2]
+bus_traffic = {}
 for bus in buses:
-    print(f"\n===== BUS {bus} =====")
-    seen = sniff(p, bus)
+    seen = sniff(p, bus); bus_traffic[bus] = seen
+    print(f"\n===== BUS {bus} (sniff) =====")
     if seen:
         print("  traffic: " + ", ".join(f"0x{a:X}x{n}" for a, n in seen.most_common(14)))
         for a, name in WATCH.items():
             if a in seen:
                 print(f"  * {name} (0x{a:X}) PRESENT x{seen[a]}")
     else:
-        print("  traffic: (none seen)")
-    if has_elm:
-        try:
-            p.set_safety_mode(Panda.SAFETY_ELM327); time.sleep(0.2)
-        except Exception as e:
-            print("  ELM327 set failed:", e)
-    else:
-        print("  (no SAFETY_ELM327 in this build; UDS TX may be blocked)")
+        print("  (no traffic)")
+
+# ---- 2) UDS read (needs TX-permissive mode) ----
+print("\n----- enabling TX for UDS -----")
+tx_ok = try_mode(p, ALLOUTPUT, "ALLOUTPUT") or try_mode(p, ELM327, "ELM327")
+if not tx_ok:
+    print("  !! could not enable a TX mode; UDS read will likely be blocked")
+for bus in buses:
+    print(f"\n===== BUS {bus} (UDS 0x7A1->0x7A9) =====")
     got = False
     for did, name in DIDS.items():
         r = isotp_read(p, bus, did)
         if r and len(r) >= 3 and r[0] == 0x62:
             payload = r[3:]; asc = "".join(chr(c) if 32 <= c < 127 else "." for c in payload)
             print(f"  0x{did:04X} {name:<16} {payload.hex()} |{asc}|"); got = True
+        elif r and r[0] == 0x7F:
+            print(f"  0x{did:04X} {name:<16} negative response {bytes(r).hex()}"); got = True
     if not got:
-        print("  (no UDS 0x62 response on this bus)")
+        print("  (no response)")
 print("\n=== done ===")
