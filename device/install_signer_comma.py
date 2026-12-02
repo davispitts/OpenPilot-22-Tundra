@@ -178,11 +178,14 @@ if not os.path.exists(PAYLOAD):
     log(f"!! payload missing: {PAYLOAD}"); raise SystemExit(1)
 
 time.sleep(0.3)
+log("-- reprogramming preamble (quiet the bus so the EPS accepts writes) --")
+uds(p, [0x85, 0x02], "85 02 DTC setting off", to=1.0, raise_on_nrc=False, retries=3)
+uds(p, [0x28, 0x03, 0x01], "28 03 01 disable normal comms", to=1.0, raise_on_nrc=False, retries=3)
+time.sleep(0.2)
 log("-- DID writes + upload --")
-# dependency order: key (201) + IV (202) first, then enable (203)
-uds(p, [0x2E, 0x02, 0x01] + list(K201), "DID 201 key", retries=4)
-uds(p, [0x2E, 0x02, 0x02] + list(IV202), "DID 202 iv", retries=4)
-uds(p, [0x2E, 0x02, 0x03, 0x01, 0, 0, 0, 0], "DID 203 enable", retries=4, raise_on_nrc=False)
+uds(p, [0x2E, 0x02, 0x03, 0x01, 0, 0, 0, 0], "DID 203", retries=4)
+uds(p, [0x2E, 0x02, 0x01] + list(K201), "DID 201", retries=4)
+uds(p, [0x2E, 0x02, 0x02] + list(IV202), "DID 202", retries=4)
 uds(p, [0x34] + list(b"\x01\x46\x01\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "RequestDownload", retries=4)
 pl = open(PAYLOAD, "rb").read(); assert len(pl) == 0x1000, f"payload len {len(pl)}"
 for i in range(4):
