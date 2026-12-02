@@ -101,17 +101,52 @@ def uds(p, req, label, to=2.0, raise_on_nrc=True):
     log(f"  {label}: ok {bytes(r).hex()}")
     return r
 
+def boot_race(p, window=150):
+    """Spam 10 03; when the EPS returns after a >300ms silence (fresh boot) fire 10 02.
+    The comma + its internal panda ride through a brief ignition blip; the EPS reboots."""
+    p.set_safety_mode(3); p.can_clear(0xFFFF)
+    log(">>> BOOT RACE armed. Blip the ignition OFF ~4s then ON now. (window %ds) <<<" % window)
+    last = time.time(); nxt = time.time(); end = time.time() + window; n = 0
+    while time.time() < end:
+        now = time.time()
+        if now >= nxt:
+            try: p.can_send(TX, bytes([0x02,0x10,0x03,0xCC,0xCC,0xCC,0xCC,0xCC]), BUS)
+            except Exception: pass
+            nxt = now + 0.020
+        try: frames = p.can_recv()
+        except Exception: frames = []
+        for m in frames:
+            if m[-1] != BUS or m[0] != RX: continue
+            d = bytes(m[-2])
+            if len(d) >= 3 and d[0] == 0x06 and d[1] == 0x50 and d[2] == 0x03:
+                n += 1; gap = now - last; last = now
+                if gap > 0.30:
+                    try: p.can_send(TX, bytes([0x02,0x10,0x02,0xCC,0xCC,0xCC,0xCC,0xCC]), BUS)
+                    except Exception: pass
+                    log("FRESH BOOT (%dms gap, saw %d) -> fired 10 02" % (gap*1000, n))
+                    time.sleep(0.05)
+                    return True
+        time.sleep(0.001)
+    log("boot race: no fresh boot caught (saw %d 50-03 responses)" % n)
+    return False
+
 p = Panda(); p.set_safety_mode(3); time.sleep(0.3)   # ELM327
 log(f"== install_signer_comma  mode={MODE}  bus={BUS}  (ELM327) ==")
 uds(p, b"\x3e\x00", "tester present", raise_on_nrc=False)
 
-# ---- sessions ----
-log("-- sessions --")
-uds(p, [0x10, 0x01], "10 01 default", raise_on_nrc=False)
-uds(p, [0x10, 0x03], "10 03 extended", raise_on_nrc=False)
-prog = uds(p, [0x10, 0x02], "10 02 programming", raise_on_nrc=False)
-prog_ok = prog is not None and prog[0] == 0x50
-log(f"   -> programming session {'ACCEPTED (no boot race needed)' if prog_ok else 'REJECTED (boot race likely required)'}")
+if MODE in ("bootrace", "bootrace-full"):
+    prog_ok = boot_race(p)
+    if not prog_ok:
+        log("== could not enter programming session via boot race =="); raise SystemExit(1)
+    log("   -> programming session via boot race: entered")
+else:
+    # ---- sessions on the running EPS (dry probe) ----
+    log("-- sessions --")
+    uds(p, [0x10, 0x01], "10 01 default", raise_on_nrc=False)
+    uds(p, [0x10, 0x03], "10 03 extended", raise_on_nrc=False)
+    prog = uds(p, [0x10, 0x02], "10 02 programming", raise_on_nrc=False)
+    prog_ok = prog is not None and prog[0] == 0x50
+    log(f"   -> programming session {'ACCEPTED (no boot race needed)' if prog_ok else 'REJECTED (boot race likely required)'}")
 
 # ---- security access (harmless) ----
 log("-- security access --")
@@ -127,7 +162,7 @@ try:
 except Exception as e:
     log("   SA failed:", e)
 
-if MODE != "full":
+if MODE not in ("full", "bootrace-full"):
     log("\n== DRY RUN complete (no writes performed) ==")
     log(f"   programming_session={'ok' if prog_ok else 'rejected'}  security_access={'ok' if sa_ok else 'failed'}")
     raise SystemExit(0)
