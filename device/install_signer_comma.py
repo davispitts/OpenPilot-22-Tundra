@@ -135,10 +135,24 @@ log(f"== install_signer_comma  mode={MODE}  bus={BUS}  (ELM327) ==")
 uds(p, b"\x3e\x00", "tester present", raise_on_nrc=False)
 
 if MODE in ("bootrace", "bootrace-full"):
-    prog_ok = boot_race(p)
-    if not prog_ok:
-        log("== could not enter programming session via boot race =="); raise SystemExit(1)
-    log("   -> programming session via boot race: entered")
+    if not boot_race(p):
+        log("== no fresh boot caught =="); raise SystemExit(1)
+    # the EPS re-inits after the boot-window 10 02; wait until it answers again
+    log("-- waiting for EPS to reappear --")
+    t0 = time.time(); alive = False
+    while time.time() - t0 < 10.0:
+        r = uds(p, b"\x3e\x00", "tester present", to=0.3, raise_on_nrc=False)
+        if r is not None and r[0] == 0x7E:
+            alive = True; log("   EPS responsive again"); break
+        time.sleep(0.1)
+    if not alive:
+        log("   EPS did not reappear within 10s")
+    # re-enter the session sequence (proven bench order), then SA follows
+    uds(p, [0x10, 0x01], "10 01 default", raise_on_nrc=False)
+    uds(p, [0x10, 0x03], "10 03 extended", raise_on_nrc=False)
+    prog = uds(p, [0x10, 0x02], "10 02 programming", raise_on_nrc=False)
+    prog_ok = prog is not None and prog[0] == 0x50
+    log(f"   -> programming session re-entered: {'ok' if prog_ok else 'FAILED (%s)' % (prog.hex() if prog else 'timeout')}")
 else:
     # ---- sessions on the running EPS (dry probe) ----
     log("-- sessions --")
