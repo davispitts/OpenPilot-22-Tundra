@@ -32,7 +32,9 @@ class CarInterface(CarInterfaceBase):
       ret.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.ALT_BRAKE.value
 
     if ret.flags & ToyotaFlags.SECOC.value:
-      ret.secOcRequired = True
+      # Tundra signs via the resident oracle, not a stored key -> don't let openpilot's
+      # no-SecOC-key gate hold the car out of Toyota safety (that kept it stuck in elm327).
+      ret.secOcRequired = candidate != CAR.TOYOTA_TUNDRA
       ret.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.SECOC.value
       # Tundra forced-zero oracle build goes ACTIVE (panda becomes sole sender of 0x2E4/0x131);
       # other SecOC cars keep the release dashcam gate.
