@@ -5,6 +5,8 @@ Safe: with no SecOC key openpilot recognizes the truck but will not steer (start
 import os, sys, shutil, subprocess
 BASE = "/data/openpilot/opendbc/car/toyota"
 VALUES, FP = os.path.join(BASE, "values.py"), os.path.join(BASE, "fingerprints.py")
+SUBST = "/data/openpilot/opendbc/car/torque_data/substitute.toml"
+SUBST_LINE = '"TOYOTA_TUNDRA" = "TOYOTA_RAV4_PRIME"'  # torque donor; else card KeyErrors in get_std_params
 
 PLATFORM = (
 "  TOYOTA_TUNDRA = ToyotaSecOCPlatformConfig(\n"
@@ -42,8 +44,21 @@ def patch(path, anchor, block):
     open(path, "w").write(s.replace(anchor, block + anchor, 1))
     print(f"  {os.path.basename(path)}: inserted"); return True
 
+def patch_substitute():
+    """Add the torque donor so get_std_params() doesn't KeyError on TOYOTA_TUNDRA."""
+    s = open(SUBST).read()
+    if "TOYOTA_TUNDRA" in s:
+        print("  substitute.toml: already has TUNDRA, skip"); return True
+    anchor = '"TOYOTA_SIENNA_4TH_GEN" = "TOYOTA_RAV4_PRIME"'  # same TSS2.5 class precedent
+    if anchor in s:
+        open(SUBST, "w").write(s.replace(anchor, anchor + "\n" + SUBST_LINE, 1))
+    else:
+        open(SUBST, "a").write("\n" + SUBST_LINE + "\n")
+    print("  substitute.toml: torque donor added"); return True
+
 if not (patch(VALUES, "  TOYOTA_RAV4_PRIME = ToyotaSecOCPlatformConfig(", PLATFORM)
-        and patch(FP, "  CAR.TOYOTA_RAV4_PRIME: {", FW)):
+        and patch(FP, "  CAR.TOYOTA_RAV4_PRIME: {", FW)
+        and patch_substitute()):
     print("ABORT: anchor mismatch, nothing applied"); sys.exit(1)
 
 print("-- validating --")

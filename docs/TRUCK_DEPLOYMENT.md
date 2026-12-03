@@ -22,6 +22,47 @@ the cost of much higher stakes (a drivable vehicle with live steering).
 - Harness intercepts the forward camera and ties openpilot into the EPS + ACC buses
   (unsupported car → custom/adapted harness; dovetails with the radar-relocation build).
 
+## Recognition status — DONE 2026-12-02 (openpilot sees the Tundra)
+
+The comma4 (openpilot v0.11.2, `release-mici`, opendbc in-tree) now fingerprints the truck
+as `TOYOTA_TUNDRA` and builds `card` cleanly. The recipe that works, all on the device's
+`/data` (survives reboots and truck power cycles):
+
+1. **Platform present**: `device/add_tundra_platform.py` adds `TOYOTA_TUNDRA`
+   (`ToyotaSecOCPlatformConfig`) to `opendbc/car/toyota/values.py` + FW to `fingerprints.py`.
+2. **Force the platform** (exact-FW match wasn't landing): append to `launch_env.sh`
+   (sourced at boot via `launch_openpilot.sh` → `launch_chffrplus.sh`):
+   ```
+   export FINGERPRINT="TOYOTA_TUNDRA"
+   export SKIP_FW_QUERY="1"
+   ```
+3. **Torque donor** (else `card` crashes `KeyError: <CAR.TOYOTA_TUNDRA>` in `get_std_params`):
+   add to `opendbc/car/torque_data/substitute.toml`:
+   ```
+   "TOYOTA_TUNDRA" = "TOYOTA_RAV4_PRIME"
+   ```
+   (same pattern Sienna 4th gen uses — same TSS2.5 SecOC class). Now baked into
+   `add_tundra_platform.py`.
+
+Verify: `strings /data/log/swaglog.* | grep -o '"safetyModel": "[a-z0-9]*"' | tail -1`
+→ `toyota` once it's up; `elm327` means `card` crashed (grep the `card.launcher` traceback).
+
+## ⚠️ DO NOT clear the dashcam gate except at the lot with the signer live
+
+`opendbc/car/toyota/interface.py` sets `ret.dashcamOnly = is_release` for SecOC cars — on a
+release build this keeps openpilot **passive** (recognized, logging, NOT touching the truck).
+That passive state is the correct resting state between now and the lot.
+
+**Flipping it to active (`dashcamOnly = False`) makes the panda seize the forward camera**
+(LKA/LTA/PCS/auto-high-beam all live on `0x2E4`/`0x131` from that one camera). With no valid
+signed replacement in the path, those ECUs lose their input and the dash throws **LTA /
+pre-collision / headlight malfunctions** (observed 2026-12-02; cleared by reverting + a key
+cycle). Going active is therefore **only** valid when: signer installed + signing live, the
+camera hand-off handled, truck parked at the lot in daylight. Never a driveway change.
+
+Revert to safe/passive = comment out the two `launch_env.sh` exports and set line 37 back to
+`ret.dashcamOnly = is_release`, reboot, key-cycle the truck.
+
 ## Phase 0 — verify the truck EPS software (MANDATORY, different PN)
 
 A different assembly PN very likely means a different application binary, so the resident we
