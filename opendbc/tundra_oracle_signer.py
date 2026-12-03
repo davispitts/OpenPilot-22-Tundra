@@ -42,8 +42,6 @@ carcontroller already built. All torque/angle authority stays in the carcontroll
 and its safety limits; this module is signing only.
 """
 from __future__ import annotations
-import threading
-import time
 
 from tss3_signer import SignerTransport, STEERING_LKA, STEERING_LTA_2  # noqa: F401
 
@@ -67,63 +65,91 @@ class SyncOracleMac:
         return (addr, signed, bus)
 
 
-class AsyncOracleMac:
-    """Non-blocking MAC source for the 100Hz loop.
+class PipelinedOracleSigner:
+    """Non-blocking, loop-driven pipelined signer. Model: spanconstant5 tss3.py.
 
-    The control loop calls submit(msg) each frame with the freshly-built (unsigned)
-    steer_command; a worker thread signs continuously and latest() returns the newest
-    completed signed frame (or None if none ready yet). The loop decides what to do when
-    no fresh MAC is available -- typically send the stock no-op / hold, NEVER block.
+    The proven TSS3 integration does NOT block and does NOT need the key: it keeps a few
+    requests in flight (SIGNER_MAX_PENDING) so the 17-32ms signer latency is hidden, and
+    publishes one signed frame per control frame, in request order. It drops lost/stale
+    requests and exposes `available`; when `available` goes False the carcontroller must
+    raise signerUnavailable -> IMMEDIATE_DISABLE (see TUNDRA_CARCONTROLLER_PATCH.md). This
+    class is the TSS2.5 (0x2E4/0x131, resident 0x777->0x7A9) analogue of that design.
 
-    Caveat repeated: a returned frame may be a few ms old. If the EPS rejects lagged
-    freshness this will show up as auth DTCs / dropped LKA in the lot test. This class
-    exists to characterize that, not to assert it works.
+    The control loop drives it each frame (do NOT call blocking sign() here):
+        collect_responses(frames)  # feed (addr,data) seen on the bus this frame
+        signed = step(addr, payload4, now_ns)  # -> newest ready signed frame or None
+        if signed is None: send nothing (panda falls back to stock after ~100ms)
+        if not signer.available: carcontroller raises signerUnavailable (disengage)
+
+    NOTE: this is loop/CAN-timing dependent; it must be validated on-device (the lot
+    acceptance test measures the latency this pipeline relies on). The resident owns the
+    freshness counter and answers in order, so publishing in sign-order keeps the EPS
+    receive-counter monotonic -- the invariant span depends on, applied to our messages.
     """
 
+    MAX_PENDING = 4
+    TIMEOUT_NS = 90_000_000  # 90ms: no valid response within this -> available=False -> disengage
+
     def __init__(self, transport: SignerTransport):
+        from collections import OrderedDict
+        from tss3_signer import build_request, tss_application, parse_response, assemble_secoc_frame
+        self._build_request = build_request
+        self._tss_application = tss_application
+        self._parse_response = parse_response
+        self._assemble = assemble_secoc_frame
         self.st = transport
         self._seq = 0
-        self._pending = None          # (addr, payload_bytes)
-        self._latest = {}             # addr -> (signed8, monotonic_ts)
-        self._lock = threading.Lock()
-        self._stop = False
-        self._t = threading.Thread(target=self._run, daemon=True)
-        self._t.start()
+        self._pending = OrderedDict()   # seq -> {"payload4":bytes, "queued_ns":int, "resp":Response|None}
+        self.available = False
+        self._last_ok_ns = 0
 
     def _next_seq(self) -> int:
         self._seq = (self._seq % 250) + 1
         return self._seq
 
-    def submit(self, msg):
-        addr, payload, _bus = msg
-        with self._lock:
-            self._pending = (addr, bytes(payload))
-
-    def latest(self, addr, max_age_s=0.05):
-        """Newest signed frame for addr if fresher than max_age_s, else None."""
-        with self._lock:
-            got = self._latest.get(addr)
-        if not got:
-            return None
-        signed, ts = got
-        return signed if (time.monotonic() - ts) <= max_age_s else None
-
-    def _run(self):
-        while not self._stop:
-            with self._lock:
-                job = self._pending
-                self._pending = None
-            if job is None:
-                time.sleep(0.001)
+    def collect_responses(self, frames, now_ns: int):
+        """Feed (addr, data) tuples seen on the bus this frame; match to pending signs."""
+        from tss3_signer import RESPONSE_ID, RESPONSE_MAGIC
+        for addr, data in frames:
+            if addr != RESPONSE_ID or len(data) < 8 or data[0] != RESPONSE_MAGIC:
                 continue
-            addr, payload = job
             try:
-                signed = self.st.sign_message(addr, payload, self._next_seq())
-                with self._lock:
-                    self._latest[addr] = (signed, time.monotonic())
-            except Exception:
-                # swallow -- control loop treats "no fresh MAC" as hold; never crash controls
-                time.sleep(0.001)
+                resp = self._parse_response(bytes(data))
+            except ValueError:
+                continue
+            if resp.seq not in self._pending:
+                continue
+            # responses come in order: earlier unanswered requests were lost -> drop them
+            for older in list(self._pending):
+                if older == resp.seq:
+                    break
+                if self._pending[older]["resp"] is None:
+                    del self._pending[older]
+            if resp.status != 0 or now_ns - self._pending[resp.seq]["queued_ns"] > self.TIMEOUT_NS:
+                self._pending.pop(resp.seq, None)
+            else:
+                self._pending[resp.seq]["resp"] = resp
+                self.available = True
+                self._last_ok_ns = now_ns
+        # staleness: nothing valid within TIMEOUT -> unavailable (carcontroller disengages)
+        if self._last_ok_ns and now_ns - self._last_ok_ns > self.TIMEOUT_NS:
+            self.available = False
 
-    def close(self):
-        self._stop = True
+    def step(self, data_id: int, payload4: bytes, now_ns: int):
+        """Publish the oldest ready signed frame (or None) and submit a new sign.
+        Returns the 8-byte signed frame to send for data_id this cycle, or None (hold)."""
+        out = None
+        if self._pending:
+            first_seq = next(iter(self._pending))
+            first = self._pending[first_seq]
+            if first["resp"] is not None:
+                out = self._assemble(first["payload4"], first["resp"])
+                self._pending.pop(first_seq, None)
+        if len(self._pending) < self.MAX_PENDING:
+            from tss3_signer import REQUEST_ID
+            seq = self._next_seq()
+            # send the request carrier frames to the resident (0x777) without waiting for the reply
+            for fr in self._build_request(self._tss_application(data_id, payload4, seq), seq):
+                self.st._send_one(REQUEST_ID, fr)
+            self._pending[seq] = {"payload4": bytes(payload4[:4]), "queued_ns": now_ns, "resp": None}
+        return out

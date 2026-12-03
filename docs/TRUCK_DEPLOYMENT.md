@@ -132,10 +132,27 @@ Only after this is boringly repeatable: incremental speed, then road.
 3. **Off public roads** until Phase 4 is repeatable and disengage is trustworthy.
 4. Panda safety limits are the backstop and are validated, not assumed.
 
+## Rate + failsafe — resolved by the spanconstant5/openpilot TSS3 reference
+
+That fork runs a key-less on-ECU signer in production (TSS3 Corolla/Camry/Crown). The
+Tundra is TSS2.5 (0x2E4/0x131, not their CONTROL_REQUEST), but the architecture answers
+two things we had open (see `opendbc/TUNDRA_CARCONTROLLER_PATCH.md`):
+
+- **Rate: the oracle is fast enough — no key needed.** Their signer is 17ms p50 / 32ms
+  p99; they hide it with a 4-deep pipeline (one publish + one new sign per control frame),
+  never blocking. At the Tundra's lower steering cadence the margin is wider. Our
+  `opendbc/tundra_oracle_signer.py` now implements this (`PipelinedOracleSigner`).
+- **Failsafe is layered:** openpilot disengages (`signerUnavailable` → IMMEDIATE_DISABLE)
+  if no valid signed response in ~90ms; the panda re-forwards the stock camera's steering
+  command if openpilot goes silent ~100ms (degrade to stock, restart angle limit from
+  measured, no jump); the brake-ECU VMC latches a fault at ~1s. "Fail to stock, never to
+  unsafe" — exactly our Phase-1 requirement, now with concrete timings to implement.
+
 ## Open questions
 
-- `msg_cnt` receive-counter alignment per DataID (0x2E4 vs 0x131) — Phase 3.
-- Resident round-trip latency at the 42 Hz LKA cadence on the real bus.
+- `msg_cnt` receive-counter alignment per DataID (0x2E4 vs 0x131) — Phase 3 acceptance test.
+- Measured resident round-trip latency on the real bus (acceptance test prints p50/p90);
+  pipeline tolerates 17–32ms, not 80ms tails — confirm we're in band.
 - Re-injecting a RAM resident into a safety ECU every ignition is novel — confirm timing
   (inject + verify before engage) and the fail-safe when it doesn't take.
 - Road-legality / insurance implications — owner's responsibility; validate off-road.

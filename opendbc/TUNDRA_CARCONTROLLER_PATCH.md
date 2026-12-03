@@ -53,24 +53,57 @@ owns freshness); keep the RESET_CNT handling so the rest of the state machine is
 `build_sync_mac` (line 100) is only used to *verify* the incoming sync; leave it. Our
 `tss3_signer.sign_sync()` can produce a sync MAC if we ever need to *send* one.
 
-## Real-time analysis (the open risk — measure, don't assume)
+## Real-time: pipeline it, don't block (reference: spanconstant5/openpilot TSS3)
 
-- Toyota LKA is 42–100Hz, LTA-2 ~50Hz. Control loop is 100Hz (10ms) and must not block.
-- One oracle round-trip = 4 CAN frames out + response wait: best ~8ms, 80ms timeout, on
-  a shared 500k bus already ~900k rx. That is NOT a drop-in 100Hz signer.
-- `AsyncOracleMac` keeps the loop unblocked, but a frame it returns may be several ms
-  old → an older freshness counter. The EPS may reject out-of-window MACs. **Whether the
-  window tolerates our latency is unknown until measured** — the acceptance test prints
-  oracle p90 latency vs the 42Hz budget and does the valid/tampered DTC comparison.
+Corrected understanding after studying the proven TSS3 oracle integration in
+`spanconstant5/openpilot` (`opendbc/car/toyota/tss3.py`). That fork runs a **key-less
+on-ECU signer in production** for TSS3 Corolla/Camry/Crown. The Tundra is TSS2.5 (a
+different message: 0x2E4/0x131 vs their CONTROL_REQUEST), but the signing *architecture*
+transfers directly, and it settles the "is the oracle fast enough" question:
+
+- Their signer answers in **17ms p50 / 32ms p99**. Ours is the same shape of round-trip.
+- They do **not** block and they do **not** need the key. They keep **`SIGNER_MAX_PENDING
+  = 4` requests in flight** (a pipeline): each control frame, publish the oldest *ready*
+  signed frame and submit the newest command to sign. The 17–32ms latency is hidden by
+  the pipeline depth; one signed frame is published per control frame.
+- Control rate is `DT_CTRL` (their comment math assumes ~100Hz; the Tundra steering
+  cadence is lower — LKA ~42Hz, LTA-2 ~50Hz — which only *widens* the margin). So the
+  oracle is fast enough for live steering when pipelined. **Scratch "need the key for
+  rate"** — the key would make signing trivial but is not required for throughput.
+
+So replace `AsyncOracleMac` (thread + latest-frame) with a **pipelined in-loop signer**
+modeled on `tss3.py.SignerTransport`: an ordered `pending` dict keyed by signer sequence,
+publish-in-order (drop lost/stale), one publish + one new sign per frame. Our resident
+owns the freshness counter and answers in order, so publishing in sign-order keeps the
+EPS receive-counter monotonic — the same invariant span relies on.
+
+## Failsafe / disengage on signer lag (the layered model to copy)
+
+span enforces a three-layer failsafe; we mirror it for TSS2.5:
+
+1. **openpilot disengages (≈90ms).** `SIGNER_TIMEOUT_NS = 90ms`. If no valid signed
+   response arrives within ~90ms of the last publish/probe (or a request is rejected, or
+   CAN goes invalid), `signer.available = False`. carstate sets `ret.signerUnavailable =
+   not available`; car_events raises `EventName.signerUnavailable` →
+   **`ET.IMMEDIATE_DISABLE`**. openpilot drops out instantly — no stale/unsigned steering.
+2. **panda falls back to stock (≈100ms).** `CONTROL_REQUEST_TIMEOUT_NS = 100ms`: if
+   openpilot's signed command stops for 100ms, the panda **re-forwards the stock camera's
+   steering command**, and restarts the angle rate-limit from the measured angle after the
+   gap (no jump). The car is never left unprotected — it degrades to **stock LKA**, exactly
+   the "fail to manual, never to unsafe" rule. For TSS2.5 this is the standard comma panda
+   behavior (camera's 0x2E4/0x131 passes through when openpilot goes silent).
+3. **car ECU latches (~1s).** The brake-ECU VMC flags request-loss ~90ms after the last
+   valid command and latches a cruise fault if it persists ~1s — the car's own backstop.
+
+Net: a lagging/dead signer → openpilot off in ~90ms → stock steering restored in ~100ms.
+This must be wired (carstate `signerUnavailable`, the `signerUnavailable` event, and the
+`available` timeout in the signer) **before** any torque, and proven statically.
 
 ### Decision gate after the lot test
-- **Acceptance PASS + p90 latency comfortably under budget + no lag rejection** → proceed
-  to a *small-bounded-torque* actuation test (next step, still at the lot).
-- **Acceptance PASS but latency/lag marginal** → the resident is proven as a signer but
-  not viable for live closed-loop at rate. Options: a leaner oracle round-trip (fewer
-  carrier frames, tighter timeout), rate-reduced LTA angle-hold only, or pursue the
-  SecOC key for software-speed `add_mac` (host-tracked counter, identical to mainline) —
-  which is the clean long-term answer.
+- **Acceptance PASS + p90 latency < ~32ms (pipeline hides it) + no lag rejection** →
+  proceed to the pipelined signer + failsafe wiring, then *small-bounded-torque* actuation.
+- **Acceptance PASS but latency erratic / counter rejection** → tighten the round-trip or
+  reduce rate; the pipeline tolerates 17–32ms, not 80ms tails on a saturated bus.
 - **Acceptance FAIL** → stop. The resident MAC is not what the EPS expects on the receive
   path; re-examine the resident freshness source before anything else. No torque.
 
