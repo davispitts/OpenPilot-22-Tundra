@@ -33,8 +33,10 @@ def sha16(p):
 
 
 def find_dbc():
-    cands = glob.glob(os.path.join(OP, "opendbc/dbc/toyota_secoc_pt_generated.dbc")) + \
-            glob.glob(os.path.join(OP, "opendbc/**/toyota_secoc_pt_generated.dbc"), recursive=True)
+    # The *_generated dbc is built in-memory from this generator SOURCE at runtime
+    # (opendbc get_generated_dbcs -> generate_all). So we edit the source, not a built file.
+    cands = glob.glob(os.path.join(OP, "opendbc/dbc/generator/toyota/toyota_secoc_pt.dbc")) + \
+            glob.glob(os.path.join(OP, "opendbc/**/generator/toyota/toyota_secoc_pt.dbc"), recursive=True)
     return cands[0] if cands else None
 
 
@@ -54,12 +56,18 @@ def revert():
 
 
 def validate():
+    # imports the patched steering code AND builds a CANParser for the regenerated dbc,
+    # so a bad dbc edit is caught here (-> auto-revert) instead of crashing card on the truck.
     r = subprocess.run(
         ["/usr/local/venv/bin/python", "-c",
          "from opendbc.car.toyota.carcontroller import CarController;"
          "from opendbc.car.toyota.carstate import CarState;"
          "from opendbc.car.toyota.tundra_oracle_signer import PipelinedOracleSigner;"
          "s=PipelinedOracleSigner(1,120); s.step(0x2e4,b'\\0\\0\\0\\0',0);"
+         "from opendbc import get_generated_dbcs;"
+         "assert 'SIGNER_RESPONSE' in get_generated_dbcs()['toyota_secoc_pt_generated'], 'SIGNER_RESPONSE missing from generated dbc';"
+         "from opendbc.can.parser import CANParser;"
+         "cp=CANParser('toyota_secoc_pt_generated', [('SIGNER_RESPONSE', 0)], 0);"
          "print('IMPORT_OK')"],
         cwd=OP, env={**os.environ, "PYTHONPATH": OP}, capture_output=True, text=True)
     out = (r.stdout + r.stderr).strip()
