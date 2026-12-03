@@ -70,11 +70,20 @@ try:
     else:
         print("no pandaStates yet")
     evs = sm['onroadEvents']
-    names = [e.name for e in evs] if evs else []
+    names = [str(e.name) for e in evs] if evs else []
     print("onroadEvents =", names or "(none)")
     for key in ("dashcamMode","startupNoControl","carUnrecognized","selfdriveInitializing","startupNoSecOcKey"):
-        if key in names:
+        if any(key in n for n in names):
             print(f"   -> {key} PRESENT")
+    # live CarParams (authoritative passive/dashcam gate) straight off the wire
+    try:
+        cpm = sm['carParams']
+        print(f"carParams.passive      = {cpm.passive}   <- THE gate (True => stuck elm327)")
+        print(f"carParams.dashcamOnly  = {cpm.dashcamOnly}")
+        print(f"carParams.carFingerprint = {cpm.carFingerprint}")
+        print(f"carParams.safetyConfigs0 = {cpm.safetyConfigs[0].safetyModel}")
+    except Exception as e:
+        print("carParams msg read failed:", e)
 except Exception as e:
     print("messaging read failed:", e)
 
