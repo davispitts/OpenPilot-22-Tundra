@@ -2,9 +2,10 @@
 # Detached installer runner. Arg: dryrun (default) | bootrace-full.
 # Frees the panda (drops ssh tunnel), runs the installer into /data/install_out.txt,
 # then reboots so openpilot/SSH return. Reconnect and cat the file.
-# PREREQS (see docs/RUNBOOK.md): truck IGNITION-ON / ENGINE OFF (engine running => the EPS
-# refuses programming, conditionsNotCorrect). After launch, ~15s in it logs "BOOT RACE armed";
-# then blip ignition fully OFF ~4s and back ON (no crank) to let the race catch the fresh boot.
+# PREREQS (see docs/RUNBOOK.md): truck running (engine ON is fine — proven). After launch, ~15s
+# in it logs "BOOT RACE armed"; catch it by RESTARTING the truck (full engine off->start so the
+# EPS reboots), several tries if needed. Busy-bus timeouts are handled by the RX-drain in the
+# installer; do NOT force engine-off.
 OUT=/data/install_out.txt
 MODE="${1:-dryrun}"
 exec >"$OUT" 2>&1

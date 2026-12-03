@@ -19,25 +19,25 @@ Lives in EPS RAM; wiped on **EPS power loss** (truck fully off). A comma reboot 
 it (EPS stays powered). So: reinstall needed after any truck power-cycle; but you can reboot the
 comma freely between install and test as long as the truck stays powered.
 
-## Boot-race install (THE procedure — engine OFF)
-The EPS refuses programming while **assisting steering (engine running)** — DID write returns
-`7f 2e 22 conditionsNotCorrect`. Install must be **ignition-ON / engine-OFF (accessory)**.
+## Boot-race install (THE procedure — engine ON is fine, PROVEN)
+Engine RUNNING works — we did the full install engine-on last night. (Earlier
+`conditionsNotCorrect`/timeouts were **busy-bus response loss**, fixed by the RX-drain already
+in `install_signer_comma.py`, NOT the engine state. Do not force engine-off.)
 
-1. Truck at **ignition-ON, engine OFF** (push start button *without* brake → dash powers up,
-   engine does NOT crank). Comma powered, SSH up, op running.
+1. Truck running (engine on), Park, brake. Comma powered, SSH up, op running.
 2. Launch install-only, detached (uses the env fix above):
    `sudo nohup bash /data/run_install.sh bootrace-full >/dev/null 2>&1 & disown`
-   (run_install.sh must set `PY=/usr/local/venv/bin/python` and `export PYTHONPATH=/data/openpilot:/data`.)
-3. Wait ~15s. The installer arms and spams `10 03` (window 150s) — it logs
-   `>>> BOOT RACE armed. Blip ignition OFF ~4s then ON now. <<<` to `/data/install_out.txt`.
-4. **Blip:** ignition fully **OFF ~4s**, then back to **ignition-ON (no crank)**. The EPS
-   reboots; the spamming installer catches the fresh boot (`FRESH BOOT (…ms gap) -> fired 10 02`).
-   The comma stays powered through the blip (standby), so the script keeps running.
-5. If missed, blip again within the 150s window; if the window lapses, relaunch (step 2).
+   (run_install.sh sets `PY=/usr/local/venv/bin/python` and `export PYTHONPATH=/data/openpilot:/data`
+   — that was the only real bug on 2026-12-03.)
+3. Wait ~15s. The installer arms and spams `10 03` (window 150s), logging
+   `>>> BOOT RACE armed … <<<` to `/data/install_out.txt`.
+4. **Catch the boot race by restarting the truck** — full key/engine cycle (off → start) so the
+   EPS reboots. It's finicky; expect to restart several times until the racer catches the fresh
+   boot (`FRESH BOOT (…ms gap) -> fired 10 02`). The comma stays powered through a restart
+   (standby), so the spamming script keeps running across cycles.
+5. If the 150s window lapses before it catches, relaunch (step 2) and keep restarting.
 6. It reappears → re-session → SA → upload → verify → reboots the comma to restore SSH.
    Reconnect, `cat /data/install_out.txt`. **Success = `uploaded + verified` and `STATE … ok=True`.**
-   With engine off the `0x00F` sync isn't broadcasting, so the end-of-run signing probe may be
-   empty — that's expected, not a failure.
 
 ## SA / security access
 AES: key = AES_ECB_enc(AES_ECB_dec(SECRET, zeros), seed), SECRET=`f05f36b7d78c03e24ab4faef2a57d044`.
