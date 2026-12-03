@@ -90,16 +90,18 @@ class PipelinedOracleSigner:
     MAX_PENDING = 4
     TIMEOUT_NS = 90_000_000  # 90ms: no valid response within this -> available=False -> disengage
 
-    def __init__(self, transport: SignerTransport):
+    def __init__(self):
+        """Transport-free: the caller feeds responses (collect_*) and sends what step()
+        returns. In openpilot the carcontroller appends step()'s request frames to
+        can_sends; on the bench/acceptance test the caller sends them over the panda."""
         from collections import OrderedDict
         from tss3_signer import build_request, tss_application, parse_response, assemble_secoc_frame
         self._build_request = build_request
         self._tss_application = tss_application
         self._parse_response = parse_response
         self._assemble = assemble_secoc_frame
-        self.st = transport
         self._seq = 0
-        self._pending = OrderedDict()   # seq -> {"payload4":bytes, "queued_ns":int, "resp":Response|None}
+        self._pending = OrderedDict()   # seq -> {"payload4":bytes, "queued_ns":int, "resp":ns|None}
         self.available = False
         self._last_ok_ns = 0
 
@@ -107,49 +109,64 @@ class PipelinedOracleSigner:
         self._seq = (self._seq % 250) + 1
         return self._seq
 
+    def _ingest(self, seq: int, status: int, mac28: int, fv4: int, now_ns: int):
+        """Match one resident response to a pending sign; update availability (shared core)."""
+        from types import SimpleNamespace
+        if seq not in self._pending:
+            return
+        # responses come in order: earlier unanswered requests were lost -> drop them
+        for older in list(self._pending):
+            if older == seq:
+                break
+            if self._pending[older]["resp"] is None:
+                del self._pending[older]
+        if status != 0 or now_ns - self._pending[seq]["queued_ns"] > self.TIMEOUT_NS:
+            self._pending.pop(seq, None)
+        else:
+            self._pending[seq]["resp"] = SimpleNamespace(status=status, mac28=mac28, fv4=fv4)
+            self.available = True
+            self._last_ok_ns = now_ns
+
+    def _staleness(self, now_ns: int):
+        if self._last_ok_ns and now_ns - self._last_ok_ns > self.TIMEOUT_NS:
+            self.available = False  # -> carcontroller raises signerUnavailable (disengage)
+
     def collect_responses(self, frames, now_ns: int):
-        """Feed (addr, data) tuples seen on the bus this frame; match to pending signs."""
+        """Raw path (acceptance test / bench): feed (addr, data) tuples seen this frame."""
         from tss3_signer import RESPONSE_ID, RESPONSE_MAGIC
         for addr, data in frames:
             if addr != RESPONSE_ID or len(data) < 8 or data[0] != RESPONSE_MAGIC:
                 continue
             try:
-                resp = self._parse_response(bytes(data))
+                r = self._parse_response(bytes(data))
             except ValueError:
                 continue
-            if resp.seq not in self._pending:
-                continue
-            # responses come in order: earlier unanswered requests were lost -> drop them
-            for older in list(self._pending):
-                if older == resp.seq:
-                    break
-                if self._pending[older]["resp"] is None:
-                    del self._pending[older]
-            if resp.status != 0 or now_ns - self._pending[resp.seq]["queued_ns"] > self.TIMEOUT_NS:
-                self._pending.pop(resp.seq, None)
-            else:
-                self._pending[resp.seq]["resp"] = resp
-                self.available = True
-                self._last_ok_ns = now_ns
-        # staleness: nothing valid within TIMEOUT -> unavailable (carcontroller disengages)
-        if self._last_ok_ns and now_ns - self._last_ok_ns > self.TIMEOUT_NS:
-            self.available = False
+            self._ingest(r.seq, r.status, r.mac28, r.fv4, now_ns)
+        self._staleness(now_ns)
+
+    def collect_decoded(self, responses, now_ns: int):
+        """openpilot path: feed DBC-decoded SIGNER_RESPONSE dicts from carstate, each with
+        int keys 'seq','status','mac28','fv4' (see tundra_integration/INTEGRATION.md)."""
+        for r in responses:
+            self._ingest(int(r["seq"]), int(r["status"]), int(r["mac28"]), int(r["fv4"]), now_ns)
+        self._staleness(now_ns)
 
     def step(self, data_id: int, payload4: bytes, now_ns: int):
-        """Publish the oldest ready signed frame (or None) and submit a new sign.
-        Returns the 8-byte signed frame to send for data_id this cycle, or None (hold)."""
+        """Publish the oldest ready signed frame and submit a new sign for this frame.
+        Returns (published_frame_or_None, request_frames) where request_frames is a list of
+        (REQUEST_ID, bytes) carrier frames to send to the resident (0x777) this cycle. The
+        caller sends/appends them; nothing here blocks or touches the bus directly."""
+        from tss3_signer import REQUEST_ID
         out = None
         if self._pending:
             first_seq = next(iter(self._pending))
             first = self._pending[first_seq]
             if first["resp"] is not None:
-                out = self._assemble(first["payload4"], first["resp"])
+                out = self._assemble(first["payload4"], first["resp"])  # == add_mac wire format
                 self._pending.pop(first_seq, None)
+        reqs = []
         if len(self._pending) < self.MAX_PENDING:
-            from tss3_signer import REQUEST_ID
             seq = self._next_seq()
-            # send the request carrier frames to the resident (0x777) without waiting for the reply
-            for fr in self._build_request(self._tss_application(data_id, payload4, seq), seq):
-                self.st._send_one(REQUEST_ID, fr)
+            reqs = [(REQUEST_ID, fr) for fr in self._build_request(self._tss_application(data_id, payload4, seq), seq)]
             self._pending[seq] = {"payload4": bytes(payload4[:4]), "queued_ns": now_ns, "resp": None}
-        return out
+        return out, reqs
