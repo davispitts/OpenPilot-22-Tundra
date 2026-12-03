@@ -157,7 +157,17 @@ log(f"== install_signer_comma  mode={MODE}  bus={BUS}  (ELM327) ==")
 if MODE in ("bootrace", "bootrace-full"):
     if not boot_race(p):
         log("== no fresh boot caught =="); raise SystemExit(1)
-    time.sleep(0.4)
+    # bench-faithful: wait for the EPS to reappear, then re-enter the full session sequence
+    log("-- reappearance --")
+    for _ in range(80):
+        r = uds(p, [0x22, 0xF1, 0x81], "22 F181", to=0.3, raise_on_nrc=False, quiet=True)
+        if r is not None:
+            log(f"   reappeared: {bytes(r).hex()[:48]}"); break
+        time.sleep(0.1)
+    uds(p, [0x10, 0x01], "10 01", raise_on_nrc=False, retries=2)
+    uds(p, [0x10, 0x03], "10 03", raise_on_nrc=False, retries=2)
+    uds(p, [0x10, 0x02], "10 02", raise_on_nrc=False, retries=2)
+    time.sleep(0.3)
 else:
     uds(p, b"\x3e\x00", "tester present", raise_on_nrc=False)
     uds(p, [0x10, 0x01], "10 01", raise_on_nrc=False)
@@ -178,15 +188,14 @@ if not os.path.exists(PAYLOAD):
     log(f"!! payload missing: {PAYLOAD}"); raise SystemExit(1)
 
 time.sleep(0.3)
-log("-- reprogramming preamble (quiet the bus so the EPS accepts writes) --")
-uds(p, [0x85, 0x02], "85 02 DTC setting off", to=1.0, raise_on_nrc=False, retries=3)
-uds(p, [0x28, 0x03, 0x01], "28 03 01 disable normal comms", to=1.0, raise_on_nrc=False, retries=3)
-time.sleep(0.2)
 log("-- DID writes + upload --")
-uds(p, [0x2E, 0x02, 0x03, 0x01, 0, 0, 0, 0], "DID 203", retries=4)
-uds(p, [0x2E, 0x02, 0x01] + list(K201), "DID 201", retries=4)
-uds(p, [0x2E, 0x02, 0x02] + list(IV202), "DID 202", retries=4)
-uds(p, [0x34] + list(b"\x01\x46\x01\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "RequestDownload", retries=4)
+uds(p, [0x2E, 0x02, 0x03, 0x01, 0, 0, 0, 0], "DID 203", retries=4, raise_on_nrc=False)
+r203 = uds(p, [0x2E, 0x02, 0x01] + list(K201), "DID 201", retries=4, raise_on_nrc=False)
+uds(p, [0x2E, 0x02, 0x02] + list(IV202), "DID 202", retries=4, raise_on_nrc=False)
+log("-- RequestDownload (also works as a diag if the DID writes NRC'd) --")
+rd = uds(p, [0x34] + list(b"\x01\x46\x01\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "RequestDownload", retries=4, raise_on_nrc=False)
+if rd is None or rd[0] != 0x74:
+    log("!! RequestDownload not accepted; cannot upload. stopping for analysis."); raise SystemExit(1)
 pl = open(PAYLOAD, "rb").read(); assert len(pl) == 0x1000, f"payload len {len(pl)}"
 for i in range(4):
     uds(p, [0x36, i + 1] + list(pl[i*0x400:(i+1)*0x400]), f"TransferData {i}", to=3.0, retries=4)
