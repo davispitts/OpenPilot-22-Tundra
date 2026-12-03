@@ -68,6 +68,12 @@ SA flakiness on a busy bus is handled by retrying with a fresh seed each attempt
 - 2026-12-02 (truck, later): boot-race install PROVEN on truck (engine OFF after hitting
   `conditionsNotCorrect` engine-on). Recognition (openpilot sees TOYOTA_TUNDRA) achieved;
   reverted to passive. Stage-2 oracle integration written + staged.
-- 2026-12-03 (lot): wasted cycles on PATH/PYTHONPATH + a wrong combined install+test one-shot
-  with engine-on and no ignition-blip guidance → timed out. Fixed env, wrote this runbook,
-  split install from acceptance.
+- 2026-12-03 (lot): env fixed (venv python + PYTHONPATH); boot-race install succeeded engine-on
+  (4/4 live-freshness signing). Forced-zero op build: **EPS ACCEPTS our signed zero frames** —
+  dash cleaned ~1/4s, reproducibly (acceptance PROVEN on the truck). Oracle p90 15.2ms < 23.8ms
+  budget → real-time viable, no key needed. OPEN: op doesn't sustain — reverts to malfunction,
+  safetyModel stuck elm327, card not crashing. Leading cause: freshness misalignment under the
+  4-deep pipeline (resident freshness likely advances per-receive not per-sign → frames 2-4
+  stale). NEXT (offline, from logs — not lot cycles): MAX_PENDING=1 + sign-just-in-time; confirm
+  resident freshness semantics; resolve the elm327/go-active gate. carstate must NOT monitor
+  0x7A9 (on-demand reply fails canValid).
