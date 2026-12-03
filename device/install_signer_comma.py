@@ -80,13 +80,22 @@ def isotp_recv(p, timeout=2.0):
     return data or None
 
 def uds(p, req, label, to=2.0, raise_on_nrc=True, quiet=False, retries=1):
+    """Match the response to the request SID; ignore crossed/stale frames on the busy bus."""
+    sid = req[0]; exp_pos = (sid + 0x40) & 0xFF
     for attempt in range(retries):
         p.can_clear(0xFFFF); isotp_send(p, bytes(req))
         t = time.time(); r = None
         while time.time() - t < to + 1.0:
-            r = isotp_recv(p, to)
-            if r and len(r) >= 3 and r[0] == 0x7F and r[2] == 0x78: continue
-            break
+            rr = isotp_recv(p, to)
+            if rr is None:
+                break
+            if len(rr) >= 3 and rr[0] == 0x7F and rr[1] == sid:
+                if rr[2] == 0x78:   # response pending
+                    t = time.time(); continue
+                r = rr; break
+            if len(rr) >= 1 and rr[0] == exp_pos:
+                r = rr; break
+            # otherwise: a crossed/stale frame for another service -> keep reading
         if r is not None:
             break
         if attempt + 1 < retries:
@@ -159,15 +168,20 @@ def transfer_block(p, counter, data, tries=6):
         isotp_send(p, bytes([0x36, counter]) + data)
         t = time.time(); r = None
         while time.time() - t < 3.5:
-            r = isotp_recv(p, 3.0)
-            if r and len(r) >= 3 and r[0] == 0x7F and r[2] == 0x78: continue
-            break
+            rr = isotp_recv(p, 3.0)
+            if rr is None: break
+            if len(rr) >= 3 and rr[0] == 0x7F and rr[1] == 0x36:
+                if rr[2] == 0x78: t = time.time(); continue
+                r = rr; break
+            if len(rr) >= 1 and rr[0] == 0x76:
+                r = rr; break
+            # stale/crossed frame -> keep reading
         if r is not None:
             if r[0] == 0x76:
                 return True
-            if r[0] == 0x7F and r[2] == 0x24:
+            if r[0] == 0x7F and len(r) >= 3 and r[1] == 0x36 and r[2] == 0x24:
                 log(f"    block {counter}: seq-error on resend -> already accepted"); return True
-            if r[0] == 0x7F:
+            if r[0] == 0x7F and len(r) >= 3 and r[1] == 0x36:
                 log(f"    block {counter}: NRC {hex(r[2])}"); return False
         log(f"    block {counter}: timeout, resend {attempt+1}")
     return False
