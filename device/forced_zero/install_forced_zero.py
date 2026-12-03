@@ -68,10 +68,9 @@ def validate():
          "d=get_generated_dbcs()['toyota_secoc_pt_generated'];"
          "assert 'SIGNER_RESPONSE' in d, 'SIGNER_RESPONSE missing from generated dbc';"
          "assert 'TUNDRA_GEAR' in d, 'TUNDRA_GEAR (0x3BF gear) missing from generated dbc';"
-         "from opendbc.can.can_define import CANDefine;"
+         "from opendbc.can import CANDefine, CANParser;"
          "cd=CANDefine('toyota_secoc_pt_generated');"
          "assert cd.dv['TUNDRA_GEAR']['GEAR'][128]=='P', 'TUNDRA_GEAR VAL map wrong';"
-         "from opendbc.can.parser import CANParser;"
          "cp=CANParser('toyota_secoc_pt_generated', [('SIGNER_RESPONSE', 0)], 0);"
          "print('IMPORT_OK')"],
         cwd=OP, env={**os.environ, "PYTHONPATH": OP}, capture_output=True, text=True)
