@@ -163,18 +163,33 @@ def inject(p, send_one, frames, seconds, hz):
     return n
 
 
+def presniff(p, seconds=2.0):
+    """Built-in bus sniff: is the FRC already sending 0x2E4/0x131 on EPS_BUS (contention)?
+    Also confirms 0x00F sync. No sending -- pure listen. Returns dict of per-id counts."""
+    key = {0x2E4: "STEERING_LKA", 0x131: "STEERING_LTA_2", 0x00F: "SECOC_SYNC", 0x7A9: "SIGNER_RESP"}
+    cnt = {}
+    t = time.time()
+    while time.time() - t < seconds:
+        for m in p.can_recv():
+            if m[-1] == BUS:
+                cnt[m[0]] = cnt.get(m[0], 0) + 1
+    log(f"[sniff] EPS_BUS {BUS} over {seconds:.0f}s:")
+    for aid, name in key.items():
+        c = cnt.get(aid, 0)
+        log(f"    {name} {hex(aid)}: {c} (~{c/seconds:.0f}Hz)")
+    return cnt
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--camera-unplugged", action="store_true",
-                    help="confirm the forward camera is physically unplugged (sole-sender)")
     ap.add_argument("--i-confirm-parked", action="store_true",
                     help="confirm truck is PARKED, standstill, hands clear, open area")
     ap.add_argument("--presign", type=int, default=64)
     args = ap.parse_args()
 
-    if not (args.camera_unplugged and args.i_confirm_parked):
-        raise SystemExit("Refusing to run. Required: --camera-unplugged --i-confirm-parked "
-                         "(see header + STAGE2_LOT_PROCEDURE.md).")
+    if not args.i_confirm_parked:
+        raise SystemExit("Refusing to run. Required: --i-confirm-parked (truck parked, "
+                         "brake set, hands clear, open area -- see STAGE2_LOT_PROCEDURE.md).")
 
     log("=== Stage 2 zero-torque acceptance test ===")
     p = Panda()
@@ -182,11 +197,18 @@ def main():
     send_one, recv = make_io(p)
     st = SignerTransport(send_one, recv)
 
-    log("[preflight] SecOC sync present on bus?")
-    sync = read_sync(p)
-    if not sync:
+    # built-in sniff: learn contention state in-run (no unplugging needed)
+    sniff = presniff(p)
+    contention = sniff.get(STEERING_LKA, 0) > 0
+    if contention:
+        log("    NOTE: FRC is already sending 0x2E4 on this bus -> two-sender contention.")
+        log("    tampered-frame DTC is still meaningful; valid-frame result may be masked by")
+        log("    the FRC's counter advancing between our sign and send. Read accordingly.")
+    else:
+        log("    no FRC 0x2E4 on this bus -> we are effectively sole sender (clean).")
+
+    if sniff.get(SECOC_SYNC, 0) == 0:
         raise SystemExit("ABORT: no SECOC_SYNCHRONIZATION (0x00F) seen -- bus not live / wrong EPS_BUS.")
-    log(f"    sync 0x00F = {sync.hex()}")
 
     log(f"[preflight] signing {args.presign} zero-torque frames via resident (also times latency)...")
     frames, lat = presign(st, args.presign)
@@ -229,8 +251,13 @@ def main():
         log("  INCONCLUSIVE via DTC length: both phases set DTCs. Inspect the raw 1902 bytes")
         log("  above and compare which DTC codes differ (valid vs tampered).")
     else:
-        log("  INCONCLUSIVE: no clear DTC delta. Check camera really unplugged, EPS_BUS, and that")
-        log("  the resident status was 0 in preflight. Do NOT proceed to torque until this is clear.")
+        log("  INCONCLUSIVE: no clear DTC delta. Check EPS_BUS and that the resident status was 0")
+        log("  above. Do NOT proceed to torque until acceptance is unambiguous.")
+    if contention:
+        log("  CONTENTION was present (FRC on 0x2E4): a weak/!accepted VALID result may be the")
+        log("  FRC advancing the counter, NOT a true reject. If tampered clearly set DTCs and")
+        log("  valid did not, that's still a PASS. If ambiguous, we make the panda sole-sender")
+        log("  (block FRC 0x2E4) and re-run -- no unplugging.")
     log("  (No torque was ever commanded; the rack was sent zero the entire run.)")
 
 
