@@ -77,9 +77,13 @@ class CarState(CarStateBase):
     if self.CP.flags & ToyotaFlags.SECOC.value:
       self.secoc_synchronization = copy.copy(cp.vl["SECOC_SYNCHRONIZATION"])
       if self.is_tundra:
-        raw = cp.vl_all["SIGNER_RESPONSE"]
         resp = []
-        for i in range(len(raw["SIGNER_SEQUENCE"])):
+        try:
+          raw = cp.vl_all["SIGNER_RESPONSE"]
+          n = len(raw["SIGNER_SEQUENCE"])
+        except Exception:
+          raw, n = None, 0
+        for i in range(n):
           if int(raw["SERVICE_ID"][i]) != 0xC9:
             continue
           seq = int(raw["SIGNER_SEQUENCE"][i])
@@ -224,8 +228,10 @@ class CarState(CarStateBase):
     pt_messages = [
       ("BLINKERS_STATE", float('nan')),
     ]
-    if CP.carFingerprint == CAR.TOYOTA_TUNDRA:
-      pt_messages.append(("SIGNER_RESPONSE", 0))  # resident oracle replies on 0x7A9 (event-rate)
+    # NOTE: do NOT add SIGNER_RESPONSE (0x7A9) here. It is an on-demand reply (only present
+    # when we send a 0x777 request), so monitoring it fails canValid and keeps card out of
+    # Toyota safety. It is still parsed and read via cp.vl_all in update() (all DBC messages
+    # are parsed regardless of this list, same as SECOC_SYNCHRONIZATION).
 
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),
