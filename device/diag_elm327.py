@@ -37,7 +37,7 @@ except Exception as e:
 hr("CarParams (live)")
 if cp_raw:
     try:
-        from cereal import car
+        from openpilot.cereal import car
         CP = car.CarParams.from_bytes(cp_raw)
         print(f"carFingerprint   = {CP.carFingerprint}")
         print(f"brand            = {CP.brand}   (car_recognized = brand!='mock')")
@@ -51,6 +51,32 @@ if cp_raw:
         print("CarParams decode failed:", e)
 else:
     print("no CarParams stored (op may not have fingerprinted yet)")
+
+# ---------- 2b. LIVE panda safety model + startup events (the real elm327 truth) ----------
+hr("LIVE panda safety + onroad events")
+try:
+    from openpilot.cereal import messaging
+    import time as _t
+    sm = messaging.SubMaster(['pandaStates', 'onroadEvents', 'carParams'])
+    t0 = _t.time()
+    while _t.time() - t0 < 3.0:
+        sm.update(100)
+        if sm.updated['pandaStates'] or sm.updated['onroadEvents']:
+            pass
+    ps = sm['pandaStates']
+    if ps and len(ps):
+        print("panda[0].safetyModel =", ps[0].safetyModel, "   (want 'toyota'; 'elm327' = NOT switched)")
+        print("panda[0].controlsAllowed =", ps[0].controlsAllowed)
+    else:
+        print("no pandaStates yet")
+    evs = sm['onroadEvents']
+    names = [e.name for e in evs] if evs else []
+    print("onroadEvents =", names or "(none)")
+    for key in ("dashcamMode","startupNoControl","carUnrecognized","selfdriveInitializing","startupNoSecOcKey"):
+        if key in names:
+            print(f"   -> {key} PRESENT")
+except Exception as e:
+    print("messaging read failed:", e)
 
 # ---------- 3. device's Tundra gear wiring ----------
 hr("device gear wiring")
