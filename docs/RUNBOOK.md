@@ -61,6 +61,37 @@ SA flakiness on a busy bus is handled by retrying with a fresh seed each attempt
   still bounds motor actuation — e.g., wheels-up, or a mechanical/again current-limit margin,
   or accept zero-torque DTC-only as sufficient. Don't improvise this at the lot.
 
+## Tundra CAN map (PROVEN from parked P→R→N→D→P capture, 2026-12-03)
+The 2022+ non-hybrid Tundra does NOT use standard Toyota gear addresses. From gearcap.txt
+(1Hz payload capture, gear choreography P→R→N→D→P, wheel bumped in first 8s):
+- **GEAR = 0x3BF (959), byte0, ONE-HOT**: `0x80`=Park `0x40`=Reverse `0x20`=Neutral `0x10`=Drive.
+  Clean 5-segment step, returns to Park. Full msg is distinct-every-frame (bytes 3-7 = counter),
+  which is why it hid among the "always changing" addrs. DBC: `BO_ 959 TUNDRA_GEAR` /
+  `SG_ GEAR : 7|8@0+`, `VAL_ 959 GEAR 128 "P" 64 "R" 32 "N" 16 "D"`. Bit-extract verified = byte0.
+- **STEER ANGLE = 0x25 (37) = STANDARD Toyota STEER_ANGLE_SENSOR, PRESENT & normal** (centered at
+  rest, swings ± on wheel turn). Mirrored in 0x371 b2-3, 0x260 b3-4, 0x131 b2-3. So angle already
+  parses in stock — angle was never the blocker.
+- GEAR_PACKET (0x3BC/956) and GEAR_PACKET_HYBRID (0x127/295) are BOTH absent on this bus. Reading
+  either returns a constant 0 → VAL 956 maps 0→"D" → op silently thought it was in Drive while parked.
+  (This is why the earlier "read GEAR_PACKET" fix did nothing — 0x3BC never arrives either.)
+- Wheel speeds (0xaa) not confirmable from a parked capture (speed=0, no change). Verify when moving.
+
+## elm327 gate — CODE-TRACED (f7db927), 2026-12-03
+Panda boots in **ELM327** (pandad `updateMultiplexingMode`) and only switches to toyota safety when
+`setSafetyMode` runs, which needs `ControlsReady` param. Chain:
+- pandad `fetchCarParams`: needs `FirmwareQueryDone` (set in card init) AND `ControlsReady`.
+- `ControlsReady` set in card.py `controls_update`, which runs only when `not CP.passive and initialized`.
+- `initialized` clears `selfdriveInitializing` — but selfdrived **times out to initialized after 6s**
+  regardless of canValid (`timed_out = frame*DT_CTRL > 6`). So canValid is NOT the elm327 gate.
+- Therefore **stuck-elm327 ⟺ CP.passive == True.** For the Tundra:
+  `passive = (not OpenpilotEnabledToggle) or dashcamOnly or (CI.CC is None)`.
+  dashcamOnly=False (our interface patch), CC exists → **prime suspect = OpenpilotEnabledToggle OFF**,
+  or the interface patch not actually active at runtime (cached CP). secOcRequired=False skips the key
+  block entirely, so the key is NOT the gate. car_recognized = brand!='mock' = True (brand="toyota").
+- **Read-only diagnostic (no flash/restart, runs while op up):** `device/diag_elm327.py` dumps
+  OpenpilotEnabledToggle / dashcamOnly / passive / safetyModel / Tundra gear wiring / card liveness.
+  Run it BEFORE the next flash so we fix the real gate, not guess.
+
 ## Session log
 - 2026-12-02 (bench): resident retarget → general TSS2.5 signer, 4/4 on bench, frame
   byte-identical to `add_mac`. Bench acceptance impossible (no `0x00F`, EPS dormant). Built
@@ -68,6 +99,12 @@ SA flakiness on a busy bus is handled by retrying with a fresh seed each attempt
 - 2026-12-02 (truck, later): boot-race install PROVEN on truck (engine OFF after hitting
   `conditionsNotCorrect` engine-on). Recognition (openpilot sees TOYOTA_TUNDRA) achieved;
   reverted to passive. Stage-2 oracle integration written + staged.
+- 2026-12-03 (analysis): cracked the parked CAN capture. GEAR = 0x3BF b0 one-hot (P80/R40/N20/D10);
+  ANGLE = standard 0x25 (present, not the blocker). Wrote + tested TUNDRA_GEAR DBC (bit-extract =
+  byte0, VAL verified) and pointed forced_zero carstate at TUNDRA_GEAR instead of the absent
+  GEAR_PACKET. Code-traced the elm327 gate to CP.passive (toggle/dashcam), NOT the key or canValid;
+  built read-only diag_elm327.py to pin it before the next flash. spanconstant5 SIGNER_START.md read:
+  it's a passive TSS3 capture/enrollment tool (CONTROL_REQUEST 0x08A), not signer integration.
 - 2026-12-03 (lot): env fixed (venv python + PYTHONPATH); boot-race install succeeded engine-on
   (4/4 live-freshness signing). Forced-zero op build: **EPS ACCEPTS our signed zero frames** —
   dash cleaned ~1/4s, reproducibly (acceptance PROVEN on the truck). Oracle p90 15.2ms < 23.8ms

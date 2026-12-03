@@ -65,7 +65,12 @@ def validate():
          "from opendbc.car.toyota.tundra_oracle_signer import PipelinedOracleSigner;"
          "s=PipelinedOracleSigner(1,120); s.step(0x2e4,b'\\0\\0\\0\\0',0);"
          "from opendbc import get_generated_dbcs;"
-         "assert 'SIGNER_RESPONSE' in get_generated_dbcs()['toyota_secoc_pt_generated'], 'SIGNER_RESPONSE missing from generated dbc';"
+         "d=get_generated_dbcs()['toyota_secoc_pt_generated'];"
+         "assert 'SIGNER_RESPONSE' in d, 'SIGNER_RESPONSE missing from generated dbc';"
+         "assert 'TUNDRA_GEAR' in d, 'TUNDRA_GEAR (0x3BF gear) missing from generated dbc';"
+         "from opendbc.can.can_define import CANDefine;"
+         "cd=CANDefine('toyota_secoc_pt_generated');"
+         "assert cd.dv['TUNDRA_GEAR']['GEAR'][128]=='P', 'TUNDRA_GEAR VAL map wrong';"
          "from opendbc.can.parser import CANParser;"
          "cp=CANParser('toyota_secoc_pt_generated', [('SIGNER_RESPONSE', 0)], 0);"
          "print('IMPORT_OK')"],

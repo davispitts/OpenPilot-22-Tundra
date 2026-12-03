@@ -30,10 +30,14 @@ class CarState(CarStateBase):
     self.cluster_speed_hyst_gap = CV.KPH_TO_MS / 2.
     self.cluster_min_speed = CV.KPH_TO_MS / 2.
 
-    if CP.flags & ToyotaFlags.SECOC.value and CP.carFingerprint != CAR.TOYOTA_TUNDRA:
+    if CP.carFingerprint == CAR.TOYOTA_TUNDRA:
+      # 2022+ non-hybrid Tundra: gear is NOT at GEAR_PACKET (0x3BC) or GEAR_PACKET_HYBRID
+      # (0x127) — neither arrives on this bus. Real gear = 0x3BF byte0, one-hot
+      # (0x80=P 0x40=R 0x20=N 0x10=D), proven from a parked P->R->N->D->P CAN capture.
+      self.shifter_values = can_define.dv["TUNDRA_GEAR"]["GEAR"]
+    elif CP.flags & ToyotaFlags.SECOC.value:
       self.shifter_values = can_define.dv["GEAR_PACKET_HYBRID"]["GEAR"]  # hybrid SecOC cars
     else:
-      # non-hybrid Tundra (SecOC) sends plain GEAR_PACKET, not the hybrid gear msg
       self.shifter_values = can_define.dv["GEAR_PACKET"]["GEAR"]
 
     # On cars with cp.vl["STEER_TORQUE_SENSOR"]["STEER_ANGLE"]
@@ -95,9 +99,9 @@ class CarState(CarStateBase):
                        "mac28": tv & 0x0FFFFFFF, "fv4": (tv >> 28) & 0xF})
         self.signer_responses = resp
       ret.gasPressed = cp.vl["GAS_PEDAL"]["GAS_PEDAL_USER"] > 0
-      # non-hybrid Tundra reads gear from GEAR_PACKET (GEAR_PACKET_HYBRID is absent -> was the
-      # 'not valid' flood that kept canValid false and openpilot out of Toyota safety / elm327)
-      can_gear = int(cp.vl["GEAR_PACKET"]["GEAR"]) if self.is_tundra else int(cp.vl["GEAR_PACKET_HYBRID"]["GEAR"])
+      # Tundra gear = 0x3BF byte0 one-hot (TUNDRA_GEAR). GEAR_PACKET/GEAR_PACKET_HYBRID are
+      # both absent on this bus; reading them gave a constant 0 ('D') while actually parked.
+      can_gear = int(cp.vl["TUNDRA_GEAR"]["GEAR"]) if self.is_tundra else int(cp.vl["GEAR_PACKET_HYBRID"]["GEAR"])
     else:
       ret.gasPressed = cp.vl["PCM_CRUISE"]["GAS_RELEASED"] == 0
       can_gear = int(cp.vl["GEAR_PACKET"]["GEAR"])
