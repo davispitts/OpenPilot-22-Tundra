@@ -151,6 +151,27 @@ def security_access(p, attempts=8):
         time.sleep(0.2)
     return False
 
+def transfer_block(p, counter, data, tries=6):
+    """0x36 TransferData with lost-response tolerance: a requestSequenceError (0x24) on a
+    resend means the block was already accepted (response eaten by the busy bus) -> success."""
+    for attempt in range(tries):
+        p.can_clear(0xFFFF)
+        isotp_send(p, bytes([0x36, counter]) + data)
+        t = time.time(); r = None
+        while time.time() - t < 3.5:
+            r = isotp_recv(p, 3.0)
+            if r and len(r) >= 3 and r[0] == 0x7F and r[2] == 0x78: continue
+            break
+        if r is not None:
+            if r[0] == 0x76:
+                return True
+            if r[0] == 0x7F and r[2] == 0x24:
+                log(f"    block {counter}: seq-error on resend -> already accepted"); return True
+            if r[0] == 0x7F:
+                log(f"    block {counter}: NRC {hex(r[2])}"); return False
+        log(f"    block {counter}: timeout, resend {attempt+1}")
+    return False
+
 p = Panda(); p.set_safety_mode(3); time.sleep(0.3)
 log(f"== install_signer_comma  mode={MODE}  bus={BUS}  (ELM327) ==")
 
@@ -198,7 +219,9 @@ if rd is None or rd[0] != 0x74:
     log("!! RequestDownload not accepted; cannot upload. stopping for analysis."); raise SystemExit(1)
 pl = open(PAYLOAD, "rb").read(); assert len(pl) == 0x1000, f"payload len {len(pl)}"
 for i in range(4):
-    uds(p, [0x36, i + 1] + list(pl[i*0x400:(i+1)*0x400]), f"TransferData {i}", to=3.0, retries=4)
+    if not transfer_block(p, i + 1, pl[i*0x400:(i+1)*0x400]):
+        log(f"!! TransferData block {i+1} failed; stopping."); raise SystemExit(1)
+    log(f"  TransferData {i}: ok")
 uds(p, [0x37], "TransferExit", retries=4)
 uds(p, [0x31, 0x01, 0x10, 0xF0] + list(b"\x45\x01" + struct.pack('!I', PRAM) + struct.pack('!I', 0x1000)), "verify 45 01", retries=4)
 log("  *** signer uploaded + verified ***")
