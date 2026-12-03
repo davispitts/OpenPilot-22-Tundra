@@ -43,7 +43,16 @@ and its safety limits; this module is signing only.
 """
 from __future__ import annotations
 
-from tss3_signer import SignerTransport, STEERING_LKA, STEERING_LTA_2  # noqa: F401
+# Dual-context import: as an openpilot package module (opendbc.car.toyota.tundra_oracle_signer)
+# OR standalone with the signer on sys.path (bench / acceptance test).
+try:
+    from opendbc.car.toyota import tss3_signer as _tss
+except Exception:  # pragma: no cover
+    import tss3_signer as _tss
+
+SignerTransport = _tss.SignerTransport
+STEERING_LKA = _tss.STEERING_LKA
+STEERING_LTA_2 = _tss.STEERING_LTA_2
 
 
 class SyncOracleMac:
@@ -90,23 +99,27 @@ class PipelinedOracleSigner:
     MAX_PENDING = 4
     TIMEOUT_NS = 90_000_000  # 90ms: no valid response within this -> available=False -> disengage
 
-    def __init__(self):
+    def __init__(self, seq_lo=1, seq_hi=250):
         """Transport-free: the caller feeds responses (collect_*) and sends what step()
         returns. In openpilot the carcontroller appends step()'s request frames to
-        can_sends; on the bench/acceptance test the caller sends them over the panda."""
+        can_sends; on the bench/acceptance test the caller sends them over the panda.
+
+        seq_lo/seq_hi: the oracle sequence range this signer uses. When two signers share
+        one resident (e.g. 0x2E4 and 0x131), give them DISJOINT ranges so responses can't be
+        cross-matched -- each signer's collect_* only ingests seqs that are in its own pending."""
         from collections import OrderedDict
-        from tss3_signer import build_request, tss_application, parse_response, assemble_secoc_frame
-        self._build_request = build_request
-        self._tss_application = tss_application
-        self._parse_response = parse_response
-        self._assemble = assemble_secoc_frame
-        self._seq = 0
+        self._build_request = _tss.build_request
+        self._tss_application = _tss.tss_application
+        self._parse_response = _tss.parse_response
+        self._assemble = _tss.assemble_secoc_frame
+        self._seq_lo, self._seq_hi = seq_lo, seq_hi
+        self._seq = seq_lo - 1
         self._pending = OrderedDict()   # seq -> {"payload4":bytes, "queued_ns":int, "resp":ns|None}
         self.available = False
         self._last_ok_ns = 0
 
     def _next_seq(self) -> int:
-        self._seq = (self._seq % 250) + 1
+        self._seq = self._seq_lo if self._seq >= self._seq_hi else self._seq + 1
         return self._seq
 
     def _ingest(self, seq: int, status: int, mac28: int, fv4: int, now_ns: int):
@@ -133,7 +146,7 @@ class PipelinedOracleSigner:
 
     def collect_responses(self, frames, now_ns: int):
         """Raw path (acceptance test / bench): feed (addr, data) tuples seen this frame."""
-        from tss3_signer import RESPONSE_ID, RESPONSE_MAGIC
+        RESPONSE_ID, RESPONSE_MAGIC = _tss.RESPONSE_ID, _tss.RESPONSE_MAGIC
         for addr, data in frames:
             if addr != RESPONSE_ID or len(data) < 8 or data[0] != RESPONSE_MAGIC:
                 continue
@@ -156,7 +169,7 @@ class PipelinedOracleSigner:
         Returns (published_frame_or_None, request_frames) where request_frames is a list of
         (REQUEST_ID, bytes) carrier frames to send to the resident (0x777) this cycle. The
         caller sends/appends them; nothing here blocks or touches the bus directly."""
-        from tss3_signer import REQUEST_ID
+        REQUEST_ID = _tss.REQUEST_ID
         out = None
         if self._pending:
             first_seq = next(iter(self._pending))
