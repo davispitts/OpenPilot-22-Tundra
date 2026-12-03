@@ -50,18 +50,24 @@ def isotp_send(p, data, timeout=0.6):
     if not got_fc and FC_DEBUG:
         log("    [no FC received; sending CFs anyway]")
     idx, sn, cnt = 6, 1, 0
-    delay = max((stmin / 1000.0) if 0 < stmin <= 0x7F else 0.0, 0.002)  # >=2ms floor
+    delay = (stmin / 1000.0) if 0 < stmin <= 0x7F else 0.001
     while idx < len(data):
         cf = bytes([0x20 | (sn & 0x0F)]) + data[idx:idx + 7]
         p.can_send(TX, cf + b'\x00' * (8 - len(cf)), BUS)
         idx += 7; sn = (sn + 1) & 0x0F; cnt += 1
-        if bs and cnt >= bs:
+        if bs and cnt >= bs:  # honor flow control if a block size was given (EPS uses BS=0)
             cnt = 0; t = time.time()
             while time.time() - t < timeout:
                 if any(b and (b[0] >> 4) == 3 for b in _rx(p)): break
                 time.sleep(0.001)
         else:
+            # drain incoming bus noise each frame so the panda RX buffer never overflows
+            # and the EPS response lands in a clean buffer after the last CF
+            try: p.can_recv()
+            except Exception: pass
             time.sleep(delay)
+    try: p.can_recv()   # final drain right before the caller reads the response
+    except Exception: pass
 
 def isotp_recv(p, timeout=2.0):
     data = b""; expected = None; t = time.time()
