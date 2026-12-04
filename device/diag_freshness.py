@@ -65,7 +65,7 @@ def uds(p, req, label, to=2.0):
 
 try:
     p = Panda()
-    p.set_safety_mode(Panda.SAFETY_ELM327, 1); time.sleep(0.5)
+    p.set_safety_mode(3, 1); time.sleep(0.5)
     log(f"panda {p.get_type()!r} fw {p.get_version()!r}")
 
     # 1. live 0x00F EPS trip/reset
@@ -82,7 +82,7 @@ try:
         log("0x00F: not seen on bus 0")
 
     # 2. resident state
-    p.set_safety_mode(Panda.SAFETY_ELM327, 1)
+    p.set_safety_mode(3, 1)
     r = uds(p, [0x23,0x15,0x01]+list(struct.pack(">I",STATE_ADDR))+[STATE_SIZE], "SID23 state", to=1.0)
     if r and len(r) >= 1+STATE_SIZE:
         raw=bytes(r[1:1+STATE_SIZE])
