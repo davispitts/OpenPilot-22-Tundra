@@ -109,6 +109,16 @@ class CarInterface(CarInterfaceBase):
     ret.openpilotLongitudinalControl = ((bool(ret.flags & ToyotaFlags.TSS2) and not (ret.flags & ToyotaFlags.RADAR_ACC)) or
                                         bool(ret.flags & ToyotaFlags.DISABLE_RADAR.value))
 
+    if candidate == CAR.TOYOTA_TUNDRA:
+      # LATERAL-ONLY. The stock radar keeps sending ACC (0x343) + ACC_CONTROL_2 (0x183) on bus 0;
+      # the comma relay only isolates the CAMERA, not the radar. With op longitudinal on, those
+      # become check_relay tx msgs (SECOC_LONG list) and the panda sees the stock radar as a
+      # relay malfunction -> blocks ALL tx (safetyTxBlocked, every 0x2E4/0x131/0x777 rejected).
+      # Disabling it selects the SECOC (non-long) tx list where 0x343 is check_relay=false and
+      # 0x183 is absent, so only the already-isolated camera addrs are relay-checked. Also sets
+      # the STOCK_LONGITUDINAL safety flag below.
+      ret.openpilotLongitudinalControl = False
+
     ret.autoResumeSng = ret.openpilotLongitudinalControl
 
     if not ret.openpilotLongitudinalControl:

@@ -99,6 +99,13 @@ class PipelinedOracleSigner:
     MAX_PENDING = 4
     TIMEOUT_NS = 90_000_000  # 90ms: no valid response within this -> available=False -> disengage
 
+    # Process-wide bus arbiter. The EPS resident reassembles ONE 4-fragment 0x777 request at a
+    # time (its state has a single assembly_seq/next_fragment), so two signers (0x2E4 + 0x131)
+    # must NOT interleave their fragments on the bus. Only the signer holding _bus_owner transmits
+    # its four fragments; the other waits. _last_owner + the per-instance yield alternate them.
+    _bus_owner = None
+    _last_owner = None
+
     def __init__(self, seq_lo=1, seq_hi=250):
         """Transport-free: the caller feeds responses (collect_*) and sends what step()
         returns. In openpilot the carcontroller appends step()'s request frames to
@@ -126,6 +133,7 @@ class PipelinedOracleSigner:
         self._outbox = []               # [(REQUEST_ID, frame), ...] remaining frags of in-flight request
         self._outbox_seq = None
         self._outbox_payload = b""
+        self._yielded = False           # arbiter fairness: yield one cycle after completing a request
 
     def _next_seq(self) -> int:
         self._seq = self._seq_lo if self._seq >= self._seq_hi else self._seq + 1
@@ -198,18 +206,27 @@ class PipelinedOracleSigner:
                 del self._pending[seq]
                 break
 
-        # 3. emit one fragment per frame: finish an in-flight request first, else start a new one
+        # 3. emit one fragment per frame, but only ONE signer transmits a request at a time
+        # (the resident reassembles a single request) -> hold/own the bus across the 4 fragments.
+        cls = PipelinedOracleSigner
         reqs = []
         if self._outbox:
             reqs = [self._outbox.pop(0)]
-            if not self._outbox:  # last fragment went out -> the request is now fully sent
+            if not self._outbox:              # last fragment sent -> request fully transmitted
+                cls._bus_owner = None         # release the bus for the other signer
+                cls._last_owner = id(self)
                 self._pending[self._outbox_seq] = {"payload4": self._outbox_payload,
                                                    "queued_ns": now_ns, "resp": None}
-        elif len(self._pending) < self.MAX_PENDING:
-            seq = self._next_seq()
-            frames = self._build_request(self._tss_application(data_id, payload4, seq), seq)
-            self._outbox = [(REQUEST_ID, fr) for fr in frames]
-            self._outbox_seq = seq
-            self._outbox_payload = bytes(payload4[:4])
-            reqs = [self._outbox.pop(0)]
+        elif cls._bus_owner is None and len(self._pending) < self.MAX_PENDING:
+            if cls._last_owner == id(self) and not self._yielded:
+                self._yielded = True          # I just transmitted; yield one cycle for fairness
+            else:
+                self._yielded = False
+                cls._bus_owner = id(self)     # claim the bus for this whole 4-fragment request
+                seq = self._next_seq()
+                frames = self._build_request(self._tss_application(data_id, payload4, seq), seq)
+                self._outbox = [(REQUEST_ID, fr) for fr in frames]
+                self._outbox_seq = seq
+                self._outbox_payload = bytes(payload4[:4])
+                reqs = [self._outbox.pop(0)]
         return out, reqs
