@@ -235,10 +235,13 @@ class CarState(CarStateBase):
     pt_messages = [
       ("BLINKERS_STATE", float('nan')),
     ]
-    # NOTE: do NOT add SIGNER_RESPONSE (0x7A9) here. It is an on-demand reply (only present
-    # when we send a 0x777 request), so monitoring it fails canValid and keeps card out of
-    # Toyota safety. It is still parsed and read via cp.vl_all in update() (all DBC messages
-    # are parsed regardless of this list, same as SECOC_SYNCHRONIZATION).
+    if CP.carFingerprint == CAR.TOYOTA_TUNDRA:
+      # SIGNER_RESPONSE (0x7A9) MUST be listed or CANParser never decodes it (it only parses
+      # messages in this list -> cp.vl_all["SIGNER_RESPONSE"] stays empty -> no signed frame is
+      # ever published). float('nan') freq sets ignore_alive=True: it IS decoded but its
+      # on-demand/absent timing does NOT gate canValid (same mechanism as BLINKERS_STATE above).
+      # Earlier removing it entirely was the bug — not adding it with a real freq.
+      pt_messages.append(("SIGNER_RESPONSE", float('nan')))
 
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),
