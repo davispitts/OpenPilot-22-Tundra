@@ -112,6 +112,56 @@ because it opens the panda raw, bypassing car safety; the in-op path is gated.)
 - relayMalfunction/controlsMismatch/canError seen alongside are downstream of blocked tx + the
   disengaged forwarding state; re-check after 0x777 is whitelisted and signed frames actually flow.
 
+## 2026-12-03 night — FULL openpilot-side integration PROVEN; only EPS SecOC freshness remains
+The entire op→panda→bus path now works end to end. Chain of fixes (each proven on the truck):
+1. GEAR 0x3BF one-hot (TUNDRA_GEAR) → op leaves elm327, reaches toyota safety (ControlsReady, passive=False).
+2. relayMalfunction blocked ALL tx (safetyTxBlocked climbing, every tx echoed src 0xC0=REJECTED). Cause:
+   stock radar sends ACC 0x343 + ACC_CONTROL_2 0x183 on bus 0; with op LONGITUDINAL on, those are
+   check_relay=true (SECOC_LONG tx list), but the comma relay only isolates the CAMERA not the radar.
+   FIX: interface.py sets openpilotLongitudinalControl=False for the Tundra (lateral-only) → STOCK_LONGITUDINAL
+   safety flag → panda uses SECOC (non-long) tx list where 0x343 is check_relay=false, 0x183 absent →
+   relayMalfunction clears, tx accepted (src 0x80). param went 2121→2633.
+3. panda tx-safety dropped our 0x777 oracle requests (not whitelisted). FIX: device/patch_panda_safety.py
+   adds 0x777 to TOYOTA_COMMON_SECOC_TX_MSGS; rebuild `cd /data/openpilot/panda && scons -j4`; reboot →
+   pandad auto-flashes (dev-signed, accepted on the cuatro panda, DFU-recoverable). Confirmed running via
+   flash_panda_now.py (running sig == board/obj binary). The comma HAS arm-none-eabi-gcc (13.2).
+4. SIGNED FRAMES NEVER PUBLISHED even with 0x7A9 coming back. Cause: CANParser ONLY decodes messages in
+   its list (parser.py: state=message_states.get(addr); None→continue). 0x7A9 was deliberately kept OUT →
+   cp.vl_all['SIGNER_RESPONSE'] always empty → signer never fed → no publish. FIX: carstate get_can_parsers
+   appends ('SIGNER_RESPONSE', float('nan')) for the Tundra — NaN freq = ignore_alive=True so it's decoded
+   WITHOUT gating canValid (MessageState.valid() returns True immediately when ignore_alive). The prior
+   "don't add it" note was WRONG (its premise 'all DBC msgs are parsed' is false).
+5. RATE: the oracle signer must emit all 4 request fragments in ONE control frame (not one-frag-per-frame,
+   not a serialized arbiter — both were my unfounded caution). The carcontroller already appends each
+   signer's 4 frags as a consecutive block so they don't interleave; the resident reassembles one request
+   at a time fine. Result: signed 0x2E4 ~98Hz, 0x131 ~45Hz, 0x7A9 ~145Hz, 0x777 ~596Hz — in the EPS budget.
+
+DEPLOY MECHANICS (fast, no full reinstall): overwrite the single changed file under
+/data/openpilot/opendbc/car/toyota/ (carstate.py / interface.py / tundra_oracle_signer.py) via
+`curl <raw pinned to COMMIT SHA> -o <path>` then `sudo reboot`. ALWAYS pin the raw URL to the commit SHA —
+raw.githubusercontent.com caches `main` ~5 min and will serve stale files. STOCK_LONGITUDINAL + the safety
+param are applied at boot (no reflash); the 0x777 whitelist needed the one panda reflash (done).
+
+THE REMAINING WALL (2026-12-03 end state): EPS power-steering malfunction light STAYS ON even though signed
+0x2E4/0x131 flow at full rate (src 0x80 accepted by panda), resident responds status=0 at 145Hz, and
+SECOC_SYNCHRONIZATION 0x00F IS live on bus 0 (payload e.g. 8124045d1f69f9fb). So the EPS receive-side SecOC
+verifier is REJECTING our MACs → the resident's freshness does not match the EPS's expected RECEIVE freshness
+for 0x2E4/0x131. This is a RESIDENT-FIRMWARE issue (Tundra freshness-state retargeting), the deep acceptance
+question the bench could never test (no 0x00F there). NEXT SESSION, offline-first:
+  - Read EPS SecOC DTCs (UDS 19 02) to confirm reject reason = MAC/freshness vs other.
+  - Read the resident state via SID 0x23 (decode_state in kai ram_runtime/tss3_request_signer.py):
+    freshness_initialized (raw[31]==1?), freshness_trip/reset/message, last_fv4 — compare to the live 0x00F
+    trip/reset on the bus. If freshness_initialized is false or trip/reset mismatch → resident isn't syncing
+    to the EPS receive counter.
+  - Confirm the Tundra auth_trip/auth_reset state addresses (derived @0xFEBE5AB4/5AB8) with kai — a wrong
+    freshness-state address makes every MAC verify-fail on the EPS receive side even though the resident
+    returns status=0 (status 0 = "I signed", NOT "the EPS will accept").
+  - Compact 1-frame request codec (functional-compact1) exists in kai's host — a resident rebuild option to
+    cut 0x777 bus load 4x if ever needed; NOT the current blocker (rate is already fine).
+All openpilot-side code is in device/forced_zero/ (carstate/interface/carcontroller/tundra_oracle_signer/
+tss3_signer/signer_response.dbc) + install_forced_zero.py. Diags: diag_elm327 / diag_bus / diag_signer_path /
+diag_panda_state. Resident is RAM-only (re-boot-race after any truck power-off).
+
 ## Session log
 - 2026-12-02 (bench): resident retarget → general TSS2.5 signer, 4/4 on bench, frame
   byte-identical to `add_mac`. Bench acceptance impossible (no `0x00F`, EPS dormant). Built
