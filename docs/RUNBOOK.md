@@ -162,6 +162,35 @@ All openpilot-side code is in device/forced_zero/ (carstate/interface/carcontrol
 tss3_signer/signer_response.dbc) + install_forced_zero.py. Diags: diag_elm327 / diag_bus / diag_signer_path /
 diag_panda_state. Resident is RAM-only (re-boot-race after any truck power-off).
 
+## 2026-12-03 night (cont.) — EPS blocker is DUAL-CPU System 2, NOT SecOC (crypto works)
+With the full signed stream live (0x2E4 ~98Hz / 0x131 ~45Hz, src 0x80 accepted by panda, resident
+status-0 @145Hz, 0x00F sync live), the EPS power-steering light stays on. Read the EPS DTCs (UDS 19 02
+under ELM327, op stopped) and decoded them against kai's fault contract
+(data/generated/corolla_hf_fault_state_contract.json). RESULT — none are SecOC/MAC/freshness:
+  - C15E3-A2  status 0xa9 (testFailed+confirmed+failedSinceClear+WARNING LIGHT) =
+    "Power Steering Control Module Processor (SYSTEM 2) — System Voltage Low"  <-- the active fault
+  - C1511-87 (Torque Sensor A, Missing Message), C1511-62 (Torque Sensor A, Signal Compare Failure),
+    C151A-17 (Torque Sensor A Supply Voltage, Above Threshold) — all status 0x10 (not-complete-since-clear)
+  - U023A-87 confirmed = camera (Image Processing Module A) lost comm = EXPECTED (we cut the camera);
+    matches the RAV4 Prime field report exactly.
+  - 14 FF FF FF clear REFUSED: NRC 0x22 (conditionsNotCorrect) — won't clear under current conditions.
+KEY: the Tundra EPS is genuinely TWO CPUs (8965F3401200 = System 1, 8965F3402200 = System 2; T-0035-22.cuw
+per SECOC-074 ships both images, each with its own 4KB EraseRoutine @FEBF0000). We installed the resident
+on System 1. The active fault is on SYSTEM 2 — the CPU we never touched. On the bench this never appeared
+because the motor was unpowered ("CPU2 redundancy not tripping" was a noted bench success); on the truck
+with the engine running + motor live, System 2 is active and faults. So the remaining wall is the
+DUAL-CPU / CPU2 cross-check (a known-open project item: "solve dual-CPU CPU2 flash + recovery"), NOT the
+signing. Leading hypotheses: (a) boot-race programming-session + power-cycling left System 2 unrecovered;
+(b) System 2's lockstep/cross-check of System 1 trips once System 1 runs our resident + op steering with
+the motor live. Note CORR (kai) says R7F701381 = one functional G3M core + a lockstep checker — reconcile
+"two CPU images" (T-0035) vs "one core+lockstep" (CORR-??): clarify whether System 2 is a separate
+programmable CPU or the lockstep checker. NEXT: read System 2 directly if it has its own diag addr; study
+the System1<->System2 cross-check / health-monitor in kai's firmware; determine if a clean single power
+cycle recovers System 2 (but that wipes the RAM resident -> reinstall), or if a System-2-side component /
+health-check handling is needed. Diags added: device/diag_freshness.py (resident state needs programming
+session -> NRC 7f in default; use after boot-race), device/diag_clear_dtc.py. EPS state read: SID 0x23 @
+0xFEBFF9F0 only works in the programming session (that's why it NRC 7f'd fresh).
+
 ## Session log
 - 2026-12-02 (bench): resident retarget → general TSS2.5 signer, 4/4 on bench, frame
   byte-identical to `add_mac`. Bench acceptance impossible (no `0x00F`, EPS dormant). Built
