@@ -92,6 +92,26 @@ Panda boots in **ELM327** (pandad `updateMultiplexingMode`) and only switches to
   OpenpilotEnabledToggle / dashcamOnly / passive / safetyModel / Tundra gear wiring / card liveness.
   Run it BEFORE the next flash so we fix the real gate, not guess.
 
+## Signer path through openpilot — ROOT CAUSE FOUND (2026-12-03 eve)
+After the gear fix got op onto **toyota safety** (left elm327), the live bus (diag_signer_path.py)
+showed op sending the stock **unsigned 0x191** LTA and **zero** signed 0x2E4/0x131 and **zero**
+0x777 oracle requests. Root cause, confirmed in panda safety source (opendbc/safety/modes/toyota.h):
+**0x777 is NOT in `TOYOTA_COMMON_SECOC_TX_MSGS`** (only 0x2E4/0x131/0x343). The panda tx-safety
+drops every non-whitelisted address, so openpilot's oracle requests never leave the panda →
+resident never answers → no signed frames. (The standalone install_signer_comma.py signs fine
+because it opens the panda raw, bypassing car safety; the in-op path is gated.)
+- FIX: whitelist 0x777 in the panda Toyota SecOC tx safety, then REBUILD + reflash the panda fw.
+  `device/patch_panda_safety.py` does the targeted on-device edit (idempotent, backup, version-robust
+  — inserts into the macro, doesn't overwrite the file). Then `cd /data/openpilot/panda && scons -j4`
+  and `sudo reboot` (pandad auto-flashes when the fw signature changes). Dev-signed fw is accepted by
+  comma pandas and DFU-recoverable (panda/board/recover.py) — not a brick risk.
+- OPEN: needs arm-none-eabi-gcc ON THE COMMA (can't build in the cloud container — proxy blocks the
+  Ubuntu toolchain mirror). If `scons` says the compiler's missing, we build the fw elsewhere and ship
+  panda_h7.bin.signed to /data/openpilot/panda/board/obj/ then reboot.
+- Signer pipeline itself is correct (step() issues 0x777 reqs when pending<MAX_PENDING=4); not the bug.
+- relayMalfunction/controlsMismatch/canError seen alongside are downstream of blocked tx + the
+  disengaged forwarding state; re-check after 0x777 is whitelisted and signed frames actually flow.
+
 ## Session log
 - 2026-12-02 (bench): resident retarget → general TSS2.5 signer, 4/4 on bench, frame
   byte-identical to `add_mac`. Bench acceptance impossible (no `0x00F`, EPS dormant). Built
