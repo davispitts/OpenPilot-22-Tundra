@@ -117,6 +117,15 @@ class PipelinedOracleSigner:
         self._pending = OrderedDict()   # seq -> {"payload4":bytes, "queued_ns":int, "resp":ns|None}
         self.available = False
         self._last_ok_ns = 0
+        # One request = four 0x777 fragments. The resident reassembles them and needs the
+        # fragments spaced (bench SignerTransport sleeps 2ms between them). openpilot can't
+        # sleep in the 100Hz loop, so we emit ONE fragment per control frame (~10ms apart) via
+        # this outbox instead of dumping all four into can_sends at once (which the resident
+        # cannot reassemble -> never answers -> pipeline stalls). The pending entry is only
+        # registered once its last fragment has gone out.
+        self._outbox = []               # [(REQUEST_ID, frame), ...] remaining frags of in-flight request
+        self._outbox_seq = None
+        self._outbox_payload = b""
 
     def _next_seq(self) -> int:
         self._seq = self._seq_lo if self._seq >= self._seq_hi else self._seq + 1
@@ -165,21 +174,42 @@ class PipelinedOracleSigner:
         self._staleness(now_ns)
 
     def step(self, data_id: int, payload4: bytes, now_ns: int):
-        """Publish the oldest ready signed frame and submit a new sign for this frame.
+        """Publish the oldest ready signed frame and emit ONE request fragment this frame.
         Returns (published_frame_or_None, request_frames) where request_frames is a list of
-        (REQUEST_ID, bytes) carrier frames to send to the resident (0x777) this cycle. The
-        caller sends/appends them; nothing here blocks or touches the bus directly."""
+        0 or 1 (REQUEST_ID, bytes) carrier frames to send to the resident (0x777) this cycle.
+        The caller sends/appends them; nothing here blocks or touches the bus directly.
+
+        Emitting one fragment per frame paces the four-frame request (~10ms apart at 100Hz) so
+        the resident can reassemble it, and expiring stale pending entries keeps requests going
+        out even if responses are missed (no permanent stall)."""
         REQUEST_ID = _tss.REQUEST_ID
+
+        # 1. expire stale unanswered pending so slots free up even with zero responses
+        for seq in list(self._pending):
+            e = self._pending[seq]
+            if e["resp"] is None and now_ns - e["queued_ns"] > self.TIMEOUT_NS:
+                del self._pending[seq]
+
+        # 2. publish the oldest ANSWERED pending frame (byte-identical to add_mac wire format)
         out = None
-        if self._pending:
-            first_seq = next(iter(self._pending))
-            first = self._pending[first_seq]
-            if first["resp"] is not None:
-                out = self._assemble(first["payload4"], first["resp"])  # == add_mac wire format
-                self._pending.pop(first_seq, None)
+        for seq in list(self._pending):
+            if self._pending[seq]["resp"] is not None:
+                out = self._assemble(self._pending[seq]["payload4"], self._pending[seq]["resp"])
+                del self._pending[seq]
+                break
+
+        # 3. emit one fragment per frame: finish an in-flight request first, else start a new one
         reqs = []
-        if len(self._pending) < self.MAX_PENDING:
+        if self._outbox:
+            reqs = [self._outbox.pop(0)]
+            if not self._outbox:  # last fragment went out -> the request is now fully sent
+                self._pending[self._outbox_seq] = {"payload4": self._outbox_payload,
+                                                   "queued_ns": now_ns, "resp": None}
+        elif len(self._pending) < self.MAX_PENDING:
             seq = self._next_seq()
-            reqs = [(REQUEST_ID, fr) for fr in self._build_request(self._tss_application(data_id, payload4, seq), seq)]
-            self._pending[seq] = {"payload4": bytes(payload4[:4]), "queued_ns": now_ns, "resp": None}
+            frames = self._build_request(self._tss_application(data_id, payload4, seq), seq)
+            self._outbox = [(REQUEST_ID, fr) for fr in frames]
+            self._outbox_seq = seq
+            self._outbox_payload = bytes(payload4[:4])
+            reqs = [self._outbox.pop(0)]
         return out, reqs
