@@ -99,13 +99,6 @@ class PipelinedOracleSigner:
     MAX_PENDING = 4
     TIMEOUT_NS = 90_000_000  # 90ms: no valid response within this -> available=False -> disengage
 
-    # Process-wide bus arbiter. The EPS resident reassembles ONE 4-fragment 0x777 request at a
-    # time (its state has a single assembly_seq/next_fragment), so two signers (0x2E4 + 0x131)
-    # must NOT interleave their fragments on the bus. Only the signer holding _bus_owner transmits
-    # its four fragments; the other waits. _last_owner + the per-instance yield alternate them.
-    _bus_owner = None
-    _last_owner = None
-
     def __init__(self, seq_lo=1, seq_hi=250):
         """Transport-free: the caller feeds responses (collect_*) and sends what step()
         returns. In openpilot the carcontroller appends step()'s request frames to
@@ -124,16 +117,6 @@ class PipelinedOracleSigner:
         self._pending = OrderedDict()   # seq -> {"payload4":bytes, "queued_ns":int, "resp":ns|None}
         self.available = False
         self._last_ok_ns = 0
-        # One request = four 0x777 fragments. The resident reassembles them and needs the
-        # fragments spaced (bench SignerTransport sleeps 2ms between them). openpilot can't
-        # sleep in the 100Hz loop, so we emit ONE fragment per control frame (~10ms apart) via
-        # this outbox instead of dumping all four into can_sends at once (which the resident
-        # cannot reassemble -> never answers -> pipeline stalls). The pending entry is only
-        # registered once its last fragment has gone out.
-        self._outbox = []               # [(REQUEST_ID, frame), ...] remaining frags of in-flight request
-        self._outbox_seq = None
-        self._outbox_payload = b""
-        self._yielded = False           # arbiter fairness: yield one cycle after completing a request
 
     def _next_seq(self) -> int:
         self._seq = self._seq_lo if self._seq >= self._seq_hi else self._seq + 1
@@ -182,17 +165,19 @@ class PipelinedOracleSigner:
         self._staleness(now_ns)
 
     def step(self, data_id: int, payload4: bytes, now_ns: int):
-        """Publish the oldest ready signed frame and emit ONE request fragment this frame.
-        Returns (published_frame_or_None, request_frames) where request_frames is a list of
-        0 or 1 (REQUEST_ID, bytes) carrier frames to send to the resident (0x777) this cycle.
-        The caller sends/appends them; nothing here blocks or touches the bus directly.
+        """Publish the oldest ready signed frame and emit a full 4-fragment request this frame.
+        Returns (published_frame_or_None, request_frames) where request_frames is the four
+        (REQUEST_ID, bytes) carrier frames for one new request (or [] when the pipeline is full).
+        The caller appends them to can_sends as a consecutive block; the resident reassembles one
+        request at a time and the carcontroller already keeps each signer's four frames together,
+        so requests don't interleave. Nothing here blocks or touches the bus.
 
-        Emitting one fragment per frame paces the four-frame request (~10ms apart at 100Hz) so
-        the resident can reassemble it, and expiring stale pending entries keeps requests going
-        out even if responses are missed (no permanent stall)."""
+        The 4 frames go out in one control cycle (wire-rate, ~hundreds of us apart) to sustain the
+        ~50-100Hz the EPS needs; MAX_PENDING hides the ~15ms resident latency, and stale-expiry
+        frees slots so a missed response can never permanently stall the pipeline."""
         REQUEST_ID = _tss.REQUEST_ID
 
-        # 1. expire stale unanswered pending so slots free up even with zero responses
+        # 1. expire stale unanswered pending so slots free up even if responses are missed
         for seq in list(self._pending):
             e = self._pending[seq]
             if e["resp"] is None and now_ns - e["queued_ns"] > self.TIMEOUT_NS:
@@ -206,27 +191,11 @@ class PipelinedOracleSigner:
                 del self._pending[seq]
                 break
 
-        # 3. emit one fragment per frame, but only ONE signer transmits a request at a time
-        # (the resident reassembles a single request) -> hold/own the bus across the 4 fragments.
-        cls = PipelinedOracleSigner
+        # 3. submit a new request (all four fragments at once) if the pipeline has room
         reqs = []
-        if self._outbox:
-            reqs = [self._outbox.pop(0)]
-            if not self._outbox:              # last fragment sent -> request fully transmitted
-                cls._bus_owner = None         # release the bus for the other signer
-                cls._last_owner = id(self)
-                self._pending[self._outbox_seq] = {"payload4": self._outbox_payload,
-                                                   "queued_ns": now_ns, "resp": None}
-        elif cls._bus_owner is None and len(self._pending) < self.MAX_PENDING:
-            if cls._last_owner == id(self) and not self._yielded:
-                self._yielded = True          # I just transmitted; yield one cycle for fairness
-            else:
-                self._yielded = False
-                cls._bus_owner = id(self)     # claim the bus for this whole 4-fragment request
-                seq = self._next_seq()
-                frames = self._build_request(self._tss_application(data_id, payload4, seq), seq)
-                self._outbox = [(REQUEST_ID, fr) for fr in frames]
-                self._outbox_seq = seq
-                self._outbox_payload = bytes(payload4[:4])
-                reqs = [self._outbox.pop(0)]
+        if len(self._pending) < self.MAX_PENDING:
+            seq = self._next_seq()
+            frames = self._build_request(self._tss_application(data_id, payload4, seq), seq)
+            reqs = [(REQUEST_ID, fr) for fr in frames]
+            self._pending[seq] = {"payload4": bytes(payload4[:4]), "queued_ns": now_ns, "resp": None}
         return out, reqs
